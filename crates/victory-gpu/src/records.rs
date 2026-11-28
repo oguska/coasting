@@ -145,9 +145,15 @@ pub(crate) fn mirrored(chunk: usize, buffer: &ID3D12Resource, bytes: u64) {
     }
 }
 
+/// The lists about to go may read the table of places (`row`), which the CPU writes with plain stores
+/// into memory that is write-combining when it lies in ReBAR VRAM (`VICTORY_UNIFIED_VRAM=1`, the
+/// run.sh default). The fence puts this thread's pending writes out before the card is given work,
+/// which a write-combining store needs before a reader may rely on it.
 pub(crate) fn before_send() {
     if on() {
         crate::um::mirror_wanted();
+        // SAFETY: a fence, no memory is touched.
+        unsafe { std::arch::x86_64::_mm_sfence() };
     }
 }
 
