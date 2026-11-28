@@ -206,6 +206,13 @@ fn bake_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// Whether records copies aside the descriptor tables the card's mirror does
+/// not show (`VICTORY_RECORDS_UNSHOWN_TABLES=0`: read in place, as before).
+fn unshown_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORDS_UNSHOWN_TABLES").is_none_or(|v| v != "0"))
+}
+
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
@@ -2441,7 +2448,19 @@ impl State {
                 }
                 continue;
             }
-            if crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table") {
+            let bytes = u64::from(group.max_dword) * 4 + 32;
+            // A table in memory the card's mirror does not show (our own descriptor heaps come from our allocator,
+            // outside the unified stretches) reads as zeros through it: every record in it names nothing. Such a
+            // table is copied aside, as one in a CPU-only reservation is (`VICTORY_RECORDS_UNSHOWN_TABLES`, on; `=0`:
+            // read in place as before). Tables the card is shown are not touched.
+            let unshown = unshown_tables() && !crate::um::holds(table as usize, bytes as usize);
+            if unshown {
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::info!(table = format_args!("{table:#x}"), "records: descriptor tables the card is not shown are copied aside (VICTORY_RECORDS_UNSHOWN_TABLES)");
+                }
+            }
+            if unshown || crate::um::cpu_ask(table, bytes, "record table") {
                 if let Some(copy) = self.beside(list, table, group.max_dword / 8 + 1, &[]) {
                     made.push((group.slot, self.scan(list, c, group, table, copy, compute)));
                     continue;
