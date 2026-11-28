@@ -3263,10 +3263,37 @@ impl HostHeap {
         if self.made.get(to).unwrap_or(0) != 0 {
             return false;
         }
-        unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), self.cpu(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        if self.stand_in_remake() {
+            // The old view is made anew in this thread's staging descriptor and put in place, as `make_at` does:
+            // a copy out of this heap, which is shader-visible, is not one D3D12 allows, and vkd3d-proton's copy
+            // for 64-byte descriptors (CopyDescriptorsSimple_embedded_64_16_packed) faults on such a source.
+            if make_twinned(&old, self.at(to), None).is_none() {
+                return false;
+            }
+            self.put(to);
+        } else {
+            unsafe { host.device.CopyDescriptorsSimple(1, self.cpu(to), self.cpu(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) };
+        }
         self.made.set(to, shown);
         self.keep(to, self.kept_in(from));
         true
+    }
+
+    /// Whether [`HostHeap::stand_in`] makes the old view anew rather than copying it out of this shader-visible
+    /// heap (`VICTORY_STAND_IN_REMAKE`; unset: when the host's view descriptors are 64 bytes, the layout whose
+    /// copy routine in vkd3d-proton faults on a shader-visible source; `=1` always, `=0` never).
+    fn stand_in_remake(&self) -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let asked = std::env::var("VICTORY_STAND_IN_REMAKE").ok();
+            let on = match asked.as_deref().map(str::trim) {
+                Some("1") => true,
+                Some("0") => false,
+                _ => self.step == 64,
+            };
+            tracing::info!(on, descriptor_bytes = self.step, asked = asked.as_deref().unwrap_or("unset"), "stand-ins made anew rather than copied out of the shader-visible heap (VICTORY_STAND_IN_REMAKE)");
+            on
+        })
     }
 
     fn cell_key(&self, index: u32) -> Option<u64> {
