@@ -132,7 +132,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         let bad_now = std::fs::read_to_string(&bad_file).unwrap_or_default();
         let bad_now: HashSet<&str> = bad_now.lines().filter_map(|l| l.split(' ').next()).collect();
         let missing = keys.iter().filter(|k| !durable.contains(k.as_str()) && !bad_now.contains(k.as_str())).count();
-        anyhow::ensure!(missing == 0 || limit.is_some(), "{missing} native pipelines still missing; rerun play to resume");
+        anyhow::ensure!(missing <= refused || limit.is_some(), "{missing} native pipelines still missing; rerun play to resume");
         println!("{} of {} native pipelines on disk ({} skipped as bad/hung)", keys.len() - missing - bad_now.len(), keys.len(), bad_now.len());
     }
     Ok(())
