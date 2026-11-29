@@ -11,8 +11,8 @@
 //! title's command list and resources (their host list and host copies, in
 //! the states the title gives, see `victory_gpu::external`). The rest passes
 //! through unchanged: sizes, flags, jitter, motion-vector scale, camera
-//! values, the resource descriptions, the context. Only the upscaler: other
-//! effects (frame generation) are refused.
+//! values, the resource descriptions, the context. The title's other effects
+//! are refused; host frame generation can use the upscaler's inputs.
 #![allow(non_snake_case)]
 // Title code calls these through its import table.
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -236,6 +236,15 @@ pub fn use_host_dir(dir: &Path) -> Result<(), String> {
     HOST.set(host)
         .map_err(|_| String::from("FidelityFX provider already initialized"))?;
     tracing::info!(folder = %dir.display(), version, "FidelityFX: selected PC upscaler");
+    #[cfg(windows)]
+    if let Ok(mode) = std::env::var("VICTORY_FIDELITYFX_FRAMEGEN")
+        && matches!(mode.as_str(), "1" | "4")
+    {
+        match victory_gpu::external::use_frame_generation(dir, mode == "4") {
+            Ok(dll) => tracing::info!(dll, mode, "FidelityFX: frame generation on the title's upscaled frames"),
+            Err(why) => tracing::warn!("FidelityFX frame generation: {why}; off"),
+        }
+    }
     Ok(())
 }
 
@@ -639,6 +648,9 @@ fn record_dispatch(
     output_size: [u32; 2],
 ) -> u32 {
     let output = dispatch.resources[6].resource.cast::<Object>();
+    // Preserve title resources and descriptions before translating them to host objects.
+    #[cfg(windows)]
+    let title = *dispatch;
     // Alive for the call (the list holds them too).
     let mut textures = Vec::new();
     let mut backing_extents = [None; 7];
@@ -699,6 +711,12 @@ fn record_dispatch(
     let code = unsafe { (host.dispatch)(context, &raw mut dispatch.header) };
     if code == OK {
         victory_gpu::external::output_written(output);
+        #[cfg(windows)]
+        list.frame_generation_inputs(
+            title.resources[1].resource.cast::<Object>().cast_const(),
+            title.resources[2].resource.cast::<Object>().cast_const(),
+            frame_inputs(&title, ctx.creation.description.flags),
+        );
         ctx.first_dispatch.call_once(|| {
             tracing::info!(render = ?dispatch.render_size, output = ?output_size, ?backing_extents,
                 jitter = ?dispatch.jitter, motion_vector_scale = ?dispatch.motion_scale,
@@ -712,6 +730,23 @@ fn record_dispatch(
         );
     }
     code
+}
+
+/// Translate the upscaler dispatch constants into frame-generation inputs.
+#[cfg(windows)]
+fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
+    let f = |i: usize| f32::from_bits(d.settings[i]);
+    victory_gpu::external::FrameInputs {
+        render: d.render_size,
+        jitter: d.jitter,
+        motion_scale: d.motion_scale,
+        frame_time_ms: f(2),
+        reset: d.settings[4] & 0xff != 0,
+        camera: [f(5), f(6), f(7), f(8)],
+        flags,
+        depth_desc: d.resources[1].description,
+        motion_desc: d.resources[2].description,
+    }
 }
 
 pub(crate) fn module() -> HleModule {
@@ -731,6 +766,45 @@ pub(crate) fn module() -> HleModule {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn frame_generation_receives_upscale_constants_and_descriptions() {
+        let resource = Resource {
+            resource: null_mut(),
+            description: [0; 8],
+            state: 0,
+        };
+        let mut dispatch = DispatchUpscale {
+            header: Header { kind: DISPATCH_UPSCALE, next: null_mut() },
+            list: null_mut(),
+            resources: [resource; 7],
+            jitter: [0.25, -0.5],
+            motion_scale: [1280.0, 720.0],
+            render_size: [1280, 720],
+            upscale_size: [1920, 1080],
+            settings: [0; 10],
+        };
+        dispatch.settings[2] = 16.5_f32.to_bits();
+        dispatch.settings[4] = 0x100;
+        for (i, value) in [0.1_f32, 1000.0, 1.2, 1.0].into_iter().enumerate() {
+            dispatch.settings[5 + i] = value.to_bits();
+        }
+        dispatch.resources[1].description = [1; 8];
+        dispatch.resources[2].description = [2; 8];
+        let frame = frame_inputs(&dispatch, 0x2b);
+        assert_eq!(frame.render, [1280, 720]);
+        assert_eq!(frame.jitter, [0.25, -0.5]);
+        assert_eq!(frame.motion_scale, [1280.0, 720.0]);
+        assert_eq!(frame.frame_time_ms, 16.5);
+        assert!(!frame.reset);
+        assert_eq!(frame.camera, [0.1, 1000.0, 1.2, 1.0]);
+        assert_eq!(frame.flags, 0x2b);
+        assert_eq!(frame.depth_desc, [1; 8]);
+        assert_eq!(frame.motion_desc, [2; 8]);
+        dispatch.settings[4] |= 1;
+        assert!(frame_inputs(&dispatch, 0).reset);
+    }
 
     #[test]
     fn validates_logical_rectangles_against_the_current_context() {

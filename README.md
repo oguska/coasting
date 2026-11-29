@@ -100,11 +100,24 @@ After your first gameplay session, warm the recorded host pipelines once to cut 
 ./run.sh warm
 ```
 
-**Optional — real AMD FSR 4 upscaling** (no Frame Gen):
+**Optional — AMD FSR 4 upscaling:**
 ```sh
 ./setup.sh fsr4
 ./run.sh play VICTORY_FSR_4K=performance   # or balanced / quality
 ```
+
+**Experimental — AMD FidelityFX frame generation:** after setting up FSR 4,
+install the frame-generation provider and enable it alongside the upscaler:
+```sh
+./setup.sh fsrfg
+./run.sh play VICTORY_FSR_4K=performance VICTORY_FIDELITYFX_FRAMEGEN=1
+```
+Mode `1` uses the analytical 3.x provider. Mode `4` requests the experimental
+ML provider and needs a compatible GPU, driver and matching in-game camera
+data. Frame generation under Proton is not yet validated; check the log for
+the selected provider and generated frames. If the provider cannot initialize
+or frame inputs are unavailable, ordinary frames are presented instead.
+Do not enable LSFG-VK at the same time.
 
 ---
 
@@ -146,7 +159,8 @@ After your first gameplay session, warm the recorded host pipelines once to cut 
 | `VICTORY_TEXTURE_ROOM_PERCENT` | `86` | Texture admission ceiling (% of DXGI VRAM budget) |
 | `VICTORY_AMBIENT_MOST` | `2.2` | Max multiplier for RT-off diffuse probe leftover light (`4.0` = upstream) |
 | `CONSOLE` | `series-x` | `series-s` for lighter Series S profile |
-| `VICTORY_FSR_4K` | unset | `performance` / `balanced` / `quality` (requires `./setup.sh fsr4`, Frame Gen OFF) |
+| `VICTORY_FSR_4K` | unset | `performance` / `balanced` / `quality` (requires `./setup.sh fsr4`) |
+| `VICTORY_FIDELITYFX_FRAMEGEN` | unset | `1`: analytical frame generation; `4`: experimental ML (requires FSR upscaling and `./setup.sh fsrfg`) |
 | `LSFGVK` | `0` | `1` allows the separately installed and configured LSFG-VK layer; does not enable native FSR Frame Generation |
 | `VICTORY_RECORDS` | `1` | `0` fixes main-character face skin artifact (slightly slower) |
 | `VICTORY_BVH_BUILDER` | `0` | `1` enables experimental Ray Tracing |

@@ -43,6 +43,48 @@ impl Recording<'_> {
     pub fn commands(&self) -> &ID3D12GraphicsCommandList {
         &self.0.list
     }
+
+    /// Keep the upscaler's depth, motion and constants for the next present.
+    pub fn frame_generation_inputs(&self, depth: This, motion: This, frame: FrameInputs) {
+        if !crate::framegen::enabled() {
+            return;
+        }
+        let (Some(depth), Some(motion)) = (
+            crate::resource::host_copy(depth),
+            crate::resource::host_copy(motion),
+        ) else {
+            return;
+        };
+        crate::framegen::record(
+            self.0,
+            crate::framegen::Inputs {
+                depth,
+                motion,
+                frame,
+                pose: None,
+            },
+        );
+    }
+}
+
+/// Upscale constants and resource descriptions needed for frame generation.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct FrameInputs {
+    pub render: [u32; 2],
+    pub jitter: [f32; 2],
+    pub motion_scale: [f32; 2],
+    pub frame_time_ms: f32,
+    pub reset: bool,
+    /// Near, far, vertical field of view, metres per view-space unit.
+    pub camera: [f32; 4],
+    pub flags: u32,
+    pub depth_desc: [u32; 8],
+    pub motion_desc: [u32; 8],
+}
+
+/// Load the frame-generation provider from the FidelityFX directory.
+pub fn use_frame_generation(dir: &std::path::Path, ml: bool) -> Result<String, String> {
+    crate::framegen::load(dir, ml)
 }
 
 /// The producer recorded its output on the host's command list.
