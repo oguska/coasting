@@ -176,6 +176,19 @@ After your first gameplay session, warm the recorded host pipelines once to cut 
 - **Main-character face skin artifact with `VICTORY_RECORDS=1`**: Set `VICTORY_RECORDS=0` as a workaround (slight FPS cost).
 - **Ray Tracing (`VICTORY_BVH_BUILDER=1`)**: Experimental; heavy GPU cost and ~40 RT shaders hang ACO on RADV (skipped via `warm-bad.txt`).
 
+### Fix and validation order
+
+1. **[VRAM fragmentation](https://github.com/oguska/coasting/issues/1):** The allocator prefers eligible partial heaps to empty ones. The free-byte counter excludes pieces still in their five-second reuse delay; it is not a measure of the largest contiguous hole. Compare pool MiB, peak VRAM and evictions on the same five-minute drive.
+2. **[Streaming](https://github.com/oguska/coasting/issues/2) and [driving dips](https://github.com/oguska/coasting/issues/5):** Correlate missing mips with evictions. Release builds no longer collect the indirect-argument address histogram on every draw; use `diag` for that breakdown. Compare individual frame times, not percentiles of interval-average FPS.
+3. **[On-demand levels](https://github.com/oguska/coasting/issues/6):** Keep disabled by default. For an explicit loading trial, `VICTORY_LEVELS_BATCH_MB=64` caps new title-upload mappings across unfinished submissions; it does not cap all RADV memory. `VICTORY_LEVELS_TRACE=1` records payload size, mapping calls and submission depth. Compare using the same save before reconsidering the default.
+4. **[Face skin](https://github.com/oguska/coasting/issues/7):** Canonical descriptor holds now survive a concurrent reclaim and are released on heap teardown (based on [upstream PR #1](https://codeberg.org/erry/coasting/pulls/1)). Keep the records-off workaround until matched close-ups confirm the visual result.
+5. **[RT-off shadows](https://github.com/oguska/coasting/issues/3) and [reflections](https://github.com/oguska/coasting/issues/4):** Capture the same view on both sides of the shadow cutoff; the alternate cascade biases affect cache warming, not draw distance. For flicker, compare consecutive frames. The named reflection clamp now skips ambiguous UAV bindings instead of writing the first matching image.
+6. **[Experimental RT](https://github.com/oguska/coasting/issues/8):** `victory.exe warm --probe <key>` retries one locally quarantined pipeline in a supervised worker without editing `warm-bad.txt`. A successful compile is not a rendering test. Keep RT off by default.
+
+Windows unit tests need Proton’s vkd3d DLL directory first:
+`source env.sh && export WINEPATH=$(win "$PROTON_DIR/files/lib/vkd3d/x86_64-windows")`.
+Without it, Wine can exit status 53 before the test harness starts.
+
 ---
 
 ## Patches
