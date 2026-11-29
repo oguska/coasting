@@ -197,23 +197,7 @@ results may vary with the game build and scene.
 - **Frametime dips while driving fast**: Dense city intersections and fast vehicle traversal can still dip below 30 FPS due to draw-count spikes and CPU command-list/streaming load (`VICTORY_FRAME_INTERVAL_MS=33` smooths pacing).
 - **`VICTORY_LEVELS_ON_DEMAND=1` crashes on RADV + xmem**: Overflows `radv/amdgpu` command-submission memory (`Not enough memory for command submission.` / `0x887A0005`) during loading. Keep `VICTORY_LEVELS_ON_DEMAND=0`.
 - **Main-character face skin artifact with `VICTORY_RECORDS=1`**: Set `VICTORY_RECORDS=0` as a workaround (slight FPS cost).
-- **Potential shader conversion overflow**: `v_cvt_flr_i32_f32` and `v_cvt_rpi_i32_f32` cast rounded floats before handling infinities or finite values outside the signed 32-bit range. The later saturation logic handles NaNs only; out-of-range results may be incorrect (`crates/victory-shader/src/emit/lower.rs`, introduced in `2957041`; tracked in [issue #12](https://github.com/oguska/coasting/issues/12)). Not reproduced on hardware.
-
-### Fix and validation order
-
-Run the diagnostic captures (Popwatch, visual replay, levels trace) with the
-options in [diagnostic.md](diagnostic.md).
-
-1. **[VRAM fragmentation](https://github.com/oguska/coasting/issues/1):** PRBC fixes now prefer cutting partial blocks and reserving tiles from the fullest fitting heap (`40b762d`, `27d42f5`); not yet validated on a comparable five-minute drive. The free-byte counter excludes pieces still in their five-second reuse delay; it is not a measure of the largest contiguous hole. Compare pool MiB, peak VRAM and evictions.
-2. **[Streaming](https://github.com/oguska/coasting/issues/2) and [driving dips](https://github.com/oguska/coasting/issues/5):** PRBC fixes cover reused/stale texture readbacks and small UAV texture copies (`1a29323`, `bbaf71d`, `77feab2`); verify whether pop-in/flicker improves. Release builds no longer collect the indirect-argument address histogram on every draw; use `diag` for that breakdown. Compare individual frame times, not percentiles of interval-average FPS.
-3. **[On-demand levels](https://github.com/oguska/coasting/issues/6):** Keep disabled by default. For an explicit loading trial, `VICTORY_LEVELS_BATCH_MB=64` caps new title-upload mappings across unfinished submissions; it does not cap all RADV memory. `VICTORY_LEVELS_TRACE=1` records payload size, mapping calls and submission depth. Compare using the same save before reconsidering the default.
-4. **[Face skin](https://github.com/oguska/coasting/issues/7):** Canonical descriptor holds now survive a concurrent reclaim and are released on heap teardown (based on [upstream PR #1](https://codeberg.org/erry/coasting/pulls/1)). Keep the records-off workaround until matched close-ups confirm the visual result.
-5. **[RT-off shadows](https://github.com/oguska/coasting/issues/3) and [reflections](https://github.com/oguska/coasting/issues/4):** Capture the same view on both sides of the shadow cutoff; the alternate cascade biases affect cache warming, not draw distance. For flicker, compare consecutive frames. The named reflection clamp now skips ambiguous UAV bindings instead of writing the first matching image.
-6. **[Experimental RT](https://github.com/oguska/coasting/issues/8):** `victory.exe warm --probe <key>` retries one locally quarantined pipeline in a supervised worker without editing `warm-bad.txt`. A successful compile is not a rendering test. Keep RT off by default.
-
-Windows unit tests need Proton’s vkd3d DLL directory first:
-`source env.sh && export WINEPATH=$(win "$PROTON_DIR/files/lib/vkd3d/x86_64-windows")`.
-Without it, Wine can exit status 53 before the test harness starts.
+- **Potential shader conversion overflow**: `v_cvt_flr_i32_f32` and `v_cvt_rpi_i32_f32` cast rounded floats before handling infinities or finite values outside the signed 32-bit range. The later saturation logic handles NaNs only; out-of-range results may be incorrect (`crates/victory-shader/src/emit/lower.rs`, introduced in `2957041`;. Not reproduced on hardware.
 
 ---
 
