@@ -188,8 +188,63 @@ pub(super) fn present(r: &Recorder, texture: &ID3D12Resource, state: u32) {
     drop(finished);
 }
 
-/// What a submission reads of buffers, by id: parts of them (copied from),
-/// or all (read some other way).
+/// Descriptor references currently in shader-visible heaps. A CBV has a
+/// bounded range; other views and counters conservatively name the buffer
+/// whole. Counts keep a resource live when another slot still names it.
+#[derive(Default)]
+struct Views {
+    whole: HashMap<u32, u64>,
+    parts: HashMap<u32, HashMap<(u64, u64), u64>>,
+    changed: HashMap<(u32, u32), Slot>,
+}
+
+impl Views {
+    fn adjust(&mut self, s: Slot, n: u64, add: bool) {
+        fn count<K: std::hash::Hash + Eq>(map: &mut HashMap<K, u64>, key: K, n: u64, add: bool) {
+            if add {
+                *map.entry(key).or_default() += n;
+            } else if let std::collections::hash_map::Entry::Occupied(mut e) = map.entry(key) {
+                if *e.get() == n {
+                    e.remove();
+                } else {
+                    *e.get_mut() -= n;
+                }
+            }
+        }
+        if s.res != NONE {
+            if s.kind == slot::CBV && s.described != 0 {
+                let from = s.address();
+                let size = u32::from_le_bytes([s.desc[8], s.desc[9], s.desc[10], s.desc[11]]);
+                let to = from.saturating_add(u64::from(size));
+                count(self.parts.entry(s.res).or_default(), (from, to), n, add);
+                if self.parts.get(&s.res).is_some_and(HashMap::is_empty) {
+                    self.parts.remove(&s.res);
+                }
+            } else {
+                count(&mut self.whole, s.res, n, add);
+            }
+        }
+        if s.counter != NONE {
+            count(&mut self.whole, s.counter, n, add);
+        }
+    }
+
+    fn update(&mut self, heap: u32, index: u32, initial: Slot, new: Slot) {
+        let old = self.changed.insert((heap, index), new).unwrap_or(initial);
+        self.adjust(old, 1, false);
+        self.adjust(new, 1, true);
+    }
+
+    fn note(&self, reads: &mut Reads) {
+        reads.all.extend(self.whole.keys().copied());
+        for (&id, ranges) in &self.parts {
+            reads.parts.entry(id).or_default().extend(ranges.keys().copied());
+        }
+    }
+}
+
+/// What a submission reads of buffers, by id: bounded parts or all
+/// (where the bounds are not known).
 #[derive(Default)]
 struct Reads {
     all: HashSet<u32>,
@@ -206,13 +261,25 @@ impl Reads {
         };
         for c in cmds {
             match c {
-                Cmd::RootView { va, .. }
-                | Cmd::IndexBuffer {
-                    view: Some((va, _, _)),
-                } => whole(va),
+                Cmd::RootView { va, .. } => whole(va),
+                Cmd::IndexBuffer {
+                    view: Some((Va::At { res, offset }, size, _)),
+                } => parts
+                    .entry(*res)
+                    .or_default()
+                    .push((*offset, offset.saturating_add(u64::from(*size)))),
                 Cmd::VertexBuffers {
                     views: Some(views), ..
-                } => views.iter().for_each(|(va, _, _)| whole(va)),
+                } => {
+                    for (va, size, _) in views {
+                        if let Va::At { res, offset } = va {
+                            parts
+                                .entry(*res)
+                                .or_default()
+                                .push((*offset, offset.saturating_add(u64::from(*size))));
+                        }
+                    }
+                }
                 Cmd::Indirect { args, count, .. } => {
                     for res in [*args, *count] {
                         whole(&Va::At { res, offset: 0 });
@@ -256,13 +323,17 @@ impl Reads {
         };
         let mut pages: Vec<(usize, usize)> = parts
             .iter()
-            .map(|&(from, to)| {
-                (
-                    from as usize / PAGE * PAGE,
-                    (to as usize).next_multiple_of(PAGE).min(size),
-                )
+            .filter_map(|&(from, to)| {
+                let from = from.min(size as u64) as usize;
+                let to = to.min(size as u64) as usize;
+                if from >= to {
+                    return None;
+                }
+                let end = to
+                    .checked_add(PAGE - 1)
+                    .map_or(size, |end| (end / PAGE * PAGE).min(size));
+                Some((from / PAGE * PAGE, end))
             })
-            .filter(|(from, to)| from < to)
             .collect();
         pages.sort_unstable();
         let mut out: Vec<(usize, usize)> = Vec::new();
@@ -307,8 +378,8 @@ struct Capture {
     contents: Vec<Content>,
     buffers: Vec<CpuBuffer>,
     known: HashSet<u32>,
-    /// Resources descriptors name, or named during the frame.
-    viewed: HashSet<u32>,
+    /// References in the current shader-visible descriptor slots.
+    viewed: Views,
     /// Read-back buffers for the slow ones: the buffer, its mapping, size,
     /// and how much of it is taken.
     blocks: Vec<(ID3D12Resource, usize, u64, u64)>,
@@ -348,7 +419,7 @@ impl Capture {
             contents: Vec::new(),
             buffers: Vec::new(),
             known: HashSet::new(),
-            viewed: HashSet::new(),
+            viewed: Views::default(),
             blocks: Vec::new(),
             deltas: File::create(r.folder.join("deltas.bin"))?,
             delta_at: AtomicU64::new(0),
@@ -692,7 +763,7 @@ impl Capture {
             .enumerate()
             .flat_map(|(i, b)| {
                 reads
-                    .pages(b.id, b.size, self.viewed.contains(&b.id))
+                    .pages(b.id, b.size, false)
                     .into_iter()
                     .map(move |(from, to)| (i, from, to))
             })
@@ -816,8 +887,9 @@ impl Capture {
             let heaps: Vec<Arc<Heap>> = read(&r.descriptors).visible().cloned().collect();
             for h in heaps {
                 let runs = runs_of(r, &h.all());
-                self.viewed
-                    .extend(runs.iter().flat_map(|(_, _, s)| [s.res, s.counter]));
+                for &(_, n, s) in &runs {
+                    self.viewed.adjust(s, u64::from(n), true);
+                }
                 self.heaps.push((h, runs));
             }
         } else {
@@ -839,7 +911,16 @@ impl Capture {
                 for i in at..at + n {
                     if seen.insert((heap, i)) {
                         let s = resolved(r, h.get(i));
-                        self.viewed.extend([s.res, s.counter]);
+                        let initial = self.heaps.iter().find(|(h, _)| h.id == heap)
+                            .and_then(|(_, runs)| {
+                                let end = runs.partition_point(|(first, _, _)| *first <= i);
+                                end.checked_sub(1).and_then(|at| {
+                                    let (first, n, slot) = runs[at];
+                                    (i - first < n).then_some(slot)
+                                })
+                            })
+                            .unwrap_or(Slot::EMPTY);
+                        self.viewed.update(heap, i, initial, s);
                         views.push((heap, i, s));
                     }
                 }
@@ -849,6 +930,7 @@ impl Capture {
         for l in lists.iter().flatten() {
             reads.note(&Cmd::all(l)?);
         }
+        self.viewed.note(&mut reads);
         let deltas = self.timed("what the CPU changed", |c| c.changed(r, &reads))?;
         let mut numbers = Vec::new();
         for l in lists {
@@ -1409,6 +1491,26 @@ mod tests {
                 param: 0,
                 va: Va::At { res: 4, offset: 5 },
             },
+            Cmd::VertexBuffers {
+                start: 0,
+                count: 2,
+                views: Some(vec![
+                    (Va::At { res: 6, offset: 4100 }, 100, 4),
+                    (Va::At { res: 6, offset: 12_000 }, 500, 4),
+                ]),
+            },
+            Cmd::IndexBuffer {
+                view: Some((Va::At { res: 7, offset: 8190 }, 4, 42)),
+            },
+            Cmd::VertexBuffers {
+                start: 0,
+                count: 3,
+                views: Some(vec![
+                    (Va::At { res: 8, offset: 123 }, 0, 4),
+                    (Va::At { res: 8, offset: 100_000 }, 16, 4),
+                    (Va::At { res: 8, offset: u64::MAX - 2 }, 16, 4),
+                ]),
+            },
         ]);
         assert_eq!(reads.pages(1, 1 << 20, false), [(0, 8192), (16384, 20480)]);
         assert_eq!(
@@ -1424,7 +1526,91 @@ mod tests {
             [(0, 100)],
             "a descriptor names it"
         );
+        assert_eq!(reads.pages(6, 1 << 20, false), [(4096, 16384)]);
+        assert_eq!(reads.pages(7, 8193, false), [(4096, 8193)]);
+        assert!(reads.pages(8, 1 << 16, false).is_empty());
         assert!(reads.pages(5, 100, false).is_empty() && reads.pages(9, 100, false).is_empty());
+    }
+
+    #[test]
+    fn descriptor_changes_follow_current_slots_and_preserve_other_reads() {
+        let cbv = |res, at: u64, size: u32| {
+            let mut s = Slot { kind: slot::CBV, described: 1, res, ..Slot::EMPTY };
+            s.set_address(at);
+            s.desc[8..12].copy_from_slice(&size.to_le_bytes());
+            s
+        };
+        let original = cbv(1, 4096, 256);
+        let other = cbv(1, 16384, 256);
+        let srv = Slot { kind: slot::SRV, res: 1, counter: 2, ..Slot::EMPTY };
+        let mut views = Views::default();
+        // Two initial slots name the same CBV.
+        views.adjust(original, 2, true);
+        let pages = |views: &Views, id| {
+            let mut reads = Reads::default();
+            views.note(&mut reads);
+            reads.pages(id, 32768, false)
+        };
+        assert_eq!(pages(&views, 1), [(4096, 8192)]);
+        views.update(10, 0, original, other);
+        assert_eq!(pages(&views, 1), [(4096, 8192), (16384, 20480)]);
+        views.update(10, 1, original, srv);
+        assert_eq!(pages(&views, 1), [(0, 32768)]);
+        assert_eq!(pages(&views, 2), [(0, 32768)]);
+        views.update(10, 1, original, Slot::EMPTY);
+        assert_eq!(pages(&views, 1), [(16384, 20480)]);
+        assert!(pages(&views, 2).is_empty());
+        views.update(10, 0, original, Slot::EMPTY);
+        assert!(pages(&views, 1).is_empty());
+
+        // A direct root view still forces the entire buffer even if a CBV
+        // covers only part of it.
+        views.update(11, 0, Slot::EMPTY, original);
+        let mut reads = Reads::default();
+        reads.note(&[Cmd::RootView {
+            graphics: true,
+            kind: slot::CBV,
+            param: 0,
+            va: Va::At { res: 1, offset: 0 },
+        }]);
+        views.note(&mut reads);
+        assert_eq!(reads.pages(1, 32768, false), [(0, 32768)]);
+    }
+
+    #[test]
+    fn descriptor_range_changes_deliver_newly_visible_bytes() {
+        let mut live = vec![0u8; 3 * PAGE];
+        live[100] = 1;
+        live[2 * PAGE + 100] = 2;
+        let mut kept = vec![0u8; live.len()];
+        let mut replay = kept.clone();
+        let mut views = Views::default();
+        let mut cbv = Slot { kind: slot::CBV, described: 1, res: 1, ..Slot::EMPTY };
+        cbv.desc[8..12].copy_from_slice(&(PAGE as u32).to_le_bytes());
+        views.update(1, 0, Slot::EMPTY, cbv);
+        let apply = |views: &Views, kept: &mut [u8], replay: &mut [u8]| {
+            let mut reads = Reads::default();
+            views.note(&mut reads);
+            for (from, to) in reads.pages(1, live.len(), false) {
+                let mut snapshot = vec![0; to - from];
+                // SAFETY: the slices are valid for the selected range.
+                let (runs, whole) = unsafe {
+                    changed_runs(live.as_ptr().add(from), kept.as_mut_ptr().add(from), &mut snapshot)
+                };
+                assert!(whole);
+                for (a, b) in runs {
+                    replay[from + a..from + b].copy_from_slice(&kept[from + a..from + b]);
+                }
+            }
+        };
+        apply(&views, &mut kept, &mut replay);
+        assert_eq!(replay[100], 1);
+        assert_eq!(replay[2 * PAGE + 100], 0);
+        cbv.set_address((2 * PAGE) as u64);
+        views.update(1, 0, Slot::EMPTY, cbv);
+        apply(&views, &mut kept, &mut replay);
+        assert_eq!(replay[100], 1);
+        assert_eq!(replay[2 * PAGE + 100], 2);
     }
 
     #[test]
