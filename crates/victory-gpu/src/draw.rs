@@ -3959,14 +3959,18 @@ impl State {
             }
             return false;
         }
-        if role == Role::ReflectedIn {
-            let found = crate::ambient::REFLECTIONS_IN.iter().find_map(|&slot| {
+        let reflection_slots = crate::ambient::reflection_slots(role);
+        if !reflection_slots.is_empty() {
+            let mut candidates = reflection_slots.iter().filter_map(|&slot| {
                 self.table_view(t, true, ResourceType::Uav, slot).filter(|(d, _)| {
-                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && matches!(d.Format.0, 42 | 26)
+                    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1
+                        && d.MipLevels == 1 && d.SampleDesc.Count == 1 && matches!(d.Format.0, 42 | 26)
                 })
             });
-            let Some((of, image)) = found else {
-                once!(program = %p.name, "no stand-in for VICTORY_AMBIENT_REFLECT_IN: matching UAV not found");
+            // The clamp writes the whole image. Format alone cannot distinguish
+            // reflection history from another UAV of the same shape.
+            let Some((of, image)) = candidates.next().filter(|_| candidates.next().is_none()) else {
+                once!(program = %p.name, "no unique reflection UAV for VICTORY_AMBIENT_REFLECT_IN");
                 return false;
             };
             let run_role = if of.Format.0 == 42 { Role::ReflectedIn } else { Role::ReflectedAlpha };

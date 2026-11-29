@@ -60,6 +60,8 @@ pub(crate) enum Role {
     /// Clamps named reflection resolves (`VICTORY_AMBIENT_REFLECT_IN`, e.g.
     /// `CS_TemporalResolve2_Opaque,CS_TemporalResolve1_Alpha` for indoor glasses/eyes).
     ReflectedIn,
+    TemporalOpaque,
+    TemporalAlpha,
 }
 
 fn reflect_in() -> &'static [String] {
@@ -108,7 +110,9 @@ pub(crate) fn role(container: &[u8]) -> Option<Role> {
     } else if has(b"CS_UpdateHistory") {
         Some(Role::Reflected)
     } else if reflect_in().iter().any(|name| has(name.as_bytes())) {
-        Some(Role::ReflectedIn)
+        Some(if has(b"CS_TemporalResolve2_Opaque") { Role::TemporalOpaque }
+            else if has(b"CS_TemporalResolve1_Alpha") { Role::TemporalAlpha }
+            else { Role::ReflectedIn })
     } else {
         None
     }
@@ -129,7 +133,14 @@ pub(crate) const REFLECTIONS: (u8, u32) = (1, 40);
 pub(crate) const REFLECTIONS_ALPHA: (u8, u32) = (1, 48);
 /// Candidate UAV slots for `VICTORY_AMBIENT_REFLECT_IN` programs
 /// (`CS_TemporalResolve2_Opaque` at `(1, 128)`, `CS_TemporalResolve1_Alpha` at `(1, 136)`).
-pub(crate) const REFLECTIONS_IN: [(u8, u32); 4] = [(1, 128), (1, 136), (1, 40), (1, 48)];
+pub(crate) fn reflection_slots(role: Role) -> &'static [(u8, u32)] {
+    match role {
+        Role::TemporalOpaque => &[(1, 128)],
+        Role::TemporalAlpha => &[(1, 136)],
+        Role::ReflectedIn => &[(1, 128), (1, 136), (1, 40), (1, 48)],
+        _ => &[],
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Set {
@@ -886,7 +897,7 @@ pub(crate) fn after(list: &HostList, role: Role, views: &Views) -> bool {
                 run(&pass.gather, 20, 45, 1);
                 run(surface, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1);
             }
-            Role::ScreenHits => unreachable!(),
+            Role::ScreenHits | Role::TemporalOpaque | Role::TemporalAlpha => unreachable!(),
             Role::Air => run(&pass.air, views.size[0].div_ceil(8), views.size[1].div_ceil(8), views.slices.div_ceil(2)),
             Role::Reflected | Role::ReflectedAlpha | Role::ReflectedIn => {
                 run(surface, views.size[0].div_ceil(8), views.size[1].div_ceil(8), 1)
