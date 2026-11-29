@@ -85,6 +85,15 @@ pub fn run(
         let cache = cfg.cache_subdir(&format!("images/fsr-{}-4k-sdr", preset.name()))?;
         victory_loader::load(&prepared, &cache)?
     } else {
+        // VICTORY_FIDELITYFX_HOST=1: the PC upscaler serves the title's own
+        // FidelityFX profile too, not only FSR 4K.
+        if std::env::var_os("VICTORY_FIDELITYFX_HOST").is_some_and(|v| v == "1")
+            && let Some(dir) = cfg.fidelityfx_dir.as_deref()
+        {
+            victory_hle::modules::fidelityfx::use_host_dir(dir)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| format!("loading the PC upscaler from {}", dir.display()))?;
+        }
         victory_loader::load(&prepared, &images)?
     };
     // The program is mapped from the copy `load` wrote: the file's bytes
