@@ -1357,28 +1357,36 @@ unsafe fn changed_runs(live: *const u8, kept: *mut u8, snapshot: &mut [u8]) -> (
     let mut runs: Vec<(usize, usize)> = Vec::new();
     let mut whole = true;
     let len = snapshot.len();
-    let complete = crate::host::read_there(live, snapshot) == len;
+    let complete = crate::host::read_into(live, snapshot);
     let mut at = 0;
     while at < len {
+        // On a failed bulk copy, retry in 64 KiB pieces before falling back
+        // to pages. Successful pieces need no page-by-page retries.
         let src = live.wrapping_add(at);
-        let n = (PAGE - src.addr() % PAGE).min(len - at);
-        if !complete && !crate::host::read_into(src, &mut snapshot[at..at + n]) {
-            whole = false;
-            at += n;
-            continue;
-        }
-        // SAFETY: this part of kept belongs only to the caller.
-        unsafe {
-            let old = std::slice::from_raw_parts_mut(kept.add(at), n);
-            if old != &snapshot[at..at + n] {
-                old.copy_from_slice(&snapshot[at..at + n]);
-                match runs.last_mut() {
-                    Some(last) if last.1 == at => last.1 = at + n,
-                    _ => runs.push((at, at + n)),
+        let n = ((64 << 10) - src.addr() % (64 << 10)).min(len - at);
+        let piece_complete = complete || crate::host::read_into(src, &mut snapshot[at..at + n]);
+        let end = at + n;
+        while at < end {
+            let src = live.wrapping_add(at);
+            let n = (PAGE - src.addr() % PAGE).min(end - at);
+            if !piece_complete && !crate::host::read_into(src, &mut snapshot[at..at + n]) {
+                whole = false;
+                at += n;
+                continue;
+            }
+            // SAFETY: this part of kept belongs only to the caller.
+            unsafe {
+                let old = std::slice::from_raw_parts_mut(kept.add(at), n);
+                if old != &snapshot[at..at + n] {
+                    old.copy_from_slice(&snapshot[at..at + n]);
+                    match runs.last_mut() {
+                        Some(last) if last.1 == at => last.1 = at + n,
+                        _ => runs.push((at, at + n)),
+                    }
                 }
             }
+            at += n;
         }
-        at += n;
     }
     (runs, whole)
 }
@@ -1447,6 +1455,38 @@ mod tests {
             assert!(!whole);
             assert_eq!(runs, [(2 * PAGE - 19, 3 * PAGE - 19)]);
             assert!(kept[PAGE - 19..2 * PAGE - 19].iter().all(|&b| b == 2));
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn sparse_large_mapping_keeps_holes_and_reads_adjacent_chunks() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        // SAFETY: the reservation is committed before writing; the hole is
+        // restored before it is written again, and the reservation is freed.
+        unsafe {
+            let len = 34 * PAGE;
+            let base = VirtualAlloc(std::ptr::null(), len, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            std::ptr::write_bytes(base, 1, len);
+            assert_ne!(VirtualFree(base.add(17 * PAGE).cast(), PAGE, MEM_DECOMMIT), 0);
+            let mut kept = vec![0; len - 19];
+            let mut snapshot = vec![0; kept.len()];
+            let (runs, whole) = changed_runs(base.add(19), kept.as_mut_ptr(), &mut snapshot);
+            assert!(!whole);
+            assert_eq!(runs, [(0, 17 * PAGE - 19), (18 * PAGE - 19, len - 19)]);
+            assert!(kept[..17 * PAGE - 19].iter().all(|&b| b == 1));
+            assert!(kept[17 * PAGE - 19..18 * PAGE - 19].iter().all(|&b| b == 0));
+            assert!(kept[18 * PAGE - 19..].iter().all(|&b| b == 1));
+
+            assert_eq!(VirtualAlloc(base.add(17 * PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), base.add(17 * PAGE).cast());
+            std::ptr::write_bytes(base.add(17 * PAGE), 2, PAGE);
+            let (runs, whole) = changed_runs(base.add(19), kept.as_mut_ptr(), &mut snapshot);
+            assert!(whole);
+            assert_eq!(runs, [(17 * PAGE - 19, 18 * PAGE - 19)]);
             assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }
