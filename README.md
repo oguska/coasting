@@ -114,10 +114,15 @@ install the frame-generation provider and enable it alongside the upscaler:
 ```
 Mode `1` uses the analytical 3.x provider. Mode `4` requests the experimental
 ML provider and needs a compatible GPU, driver and matching in-game camera
-data. Frame generation under Proton is not yet validated; check the log for
-the selected provider and generated frames. If the provider cannot initialize
-or frame inputs are unavailable, ordinary frames are presented instead.
-Do not enable LSFG-VK at the same time.
+data. Check the log for the selected provider and generated frames. If the
+provider cannot initialize or frame inputs are unavailable, ordinary frames
+are presented instead. Do not enable LSFG-VK at the same time.
+
+The F3 panel shows native FPS separately from FG's proxy-reported presentation
+rate; `FG ON -- FPS` means the presentation-rate sample is not ready. The
+Series X path captures the scene before the recognized game HUD composition
+to reduce UI ghosting. A user confirmed that this resolved their HUD issue;
+results may vary with the game build and scene.
 
 ---
 
@@ -187,6 +192,7 @@ Do not enable LSFG-VK at the same time.
 - **High VRAM over long sessions (64 MiB texture pool fragmentation)**: After 5+ minutes of driving, fragmented free holes inside 64 MiB texture pool heaps can hold 2–4+ GiB of committed VRAM and trigger aggressive eviction.
 - **Texture streaming pop-in & ground flickering**: High-speed driving and rapid camera movement can still show texture pop-in and occasional ground texture flickering while mip levels stream/evict.
 - **Short-range / player-following shadows (RT OFF)**: With ray tracing disabled (`VICTORY_BVH_BUILDER=0`), shadows render within a limited radius around the player and pop in as you move.
+- **Frame generation shadow ghosting**: Moving traffic shadows can leave trails with FG on, even when FSR upscaling alone is clean. Camera near/far handling was updated, but its effect on this issue has not yet been verified in gameplay.
 - **Building reflections & lighting flicker (RT OFF)**: Some building windows, glossy surfaces, and indirect lights still flash colors without RT. `VICTORY_NAN_GUARD=1 VICTORY_EARLY_DEPTH=1` helps, but does not eliminate all reflection flicker.
 - **Frametime dips while driving fast**: Dense city intersections and fast vehicle traversal can still dip below 30 FPS due to draw-count spikes and CPU command-list/streaming load (`VICTORY_FRAME_INTERVAL_MS=33` smooths pacing).
 - **`VICTORY_LEVELS_ON_DEMAND=1` crashes on RADV + xmem**: Overflows `radv/amdgpu` command-submission memory (`Not enough memory for command submission.` / `0x887A0005`) during loading. Keep `VICTORY_LEVELS_ON_DEMAND=0`.
@@ -227,7 +233,10 @@ Built directly on **[VIctory-xmem](https://github.com/lobomfz/VIctory-xmem)** by
 - [proneonn/Vertex](https://github.com/proneonn/Vertex) (Native KB+M, pool reclamation & VRAM tuning ideas)
 - [hotdaduska/hotscarlett](https://git.ctag-cf.com/hotdaduska/hotscarlett) (`VICTORY_NAN_GUARD`, `VICTORY_EARLY_DEPTH`, DirectStorage worker tuning)
 - [LibsMQG/hle-d3d12-amd](https://github.com/LibsMQG/hle-d3d12-amd) by **libs** (placed-view shapes keyed without a texture description's filler and the view words the host never reads: the placed-view shape leak), and the fixes it carries: **EatCodeSleep2** (stale descriptors on null CBV writes), **AscilCH** (`v_div_fixup_f32` infinities, fence COM references held in queue waits/signals), **David** (PSV0 semantic names, repeats included), **HailLucifer666** (exact placement page give-back), **avt0m4t** (gamepad state for non-gamepad readings); ported to coasting by **PRBC**
-- [Belobug](https://github.com/Belobug/VIctory-Belobug-AMD), [myokex](https://github.com/myokex/victory-amd), [PastiiJay/klbf-lab](https://github.com/PastiiJay/klbf-lab), [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX), [fxceless](https://github.com/fxceless/victory-fork), [DexNom](https://github.com/DexNom/VIctory), [FQY55kai](https://github.com/FQY55kai/ZJOU-VICTORY), [triippywhale](https://github.com/triippywhale/VIctory-7900XTX), [trustno1-coder](https://github.com/trustno1-coder/VIctory-NVIDIA), Neptune, SmokinDoinkV1, Geckomacabre, and cxy0072019-sketch.
+- [PRBC/coasting — `pr` branch](https://codeberg.org/PRBC/coasting/src/branch/pr) (texture-pool allocation, texture read-back and reuse, frame pacing, and pipeline-worker fixes)
+- [crossducking/RAZDA4A-XEN](https://github.com/crossducking/RAZDA4A-XEN) (FidelityFX frame-generation integration and proxy swapchain)
+- [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA) (pre-HUD scene capture for frame generation and camera near/far handling)
+- [Belobug](https://github.com/Belobug/VIctory-Belobug-AMD), [myokex](https://github.com/myokex/victory-amd), [PastiiJay/klbf-lab](https://github.com/PastiiJay/klbf-lab), [avatarmanz](https://github.com/avatarmanz/VIctory-7900XTX), [fxceless](https://github.com/fxceless/victory-fork), [DexNom](https://github.com/DexNom/VIctory), [FQY55kai](https://github.com/FQY55kai/ZJOU-VICTORY), [triippywhale](https://github.com/triippywhale/VIctory-7900XTX), Neptune, SmokinDoinkV1, Geckomacabre, and cxy0072019-sketch.
 
 ## License
 

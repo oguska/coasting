@@ -736,13 +736,17 @@ fn record_dispatch(
 #[cfg(windows)]
 fn frame_inputs(d: &DispatchUpscale, flags: u32) -> victory_gpu::external::FrameInputs {
     let f = |i: usize| f32::from_bits(d.settings[i]);
+    let (mut near, mut far) = (f(5), f(6));
+    if near > far {
+        std::mem::swap(&mut near, &mut far);
+    }
     victory_gpu::external::FrameInputs {
         render: d.render_size,
         jitter: d.jitter,
         motion_scale: d.motion_scale,
         frame_time_ms: f(2),
         reset: d.settings[4] & 0xff != 0,
-        camera: [f(5), f(6), f(7), f(8)],
+        camera: [near, far, f(7), f(8)],
         flags,
         depth_desc: d.resources[1].description,
         motion_desc: d.resources[2].description,
@@ -799,6 +803,9 @@ mod tests {
         assert_eq!(frame.frame_time_ms, 16.5);
         assert!(!frame.reset);
         assert_eq!(frame.camera, [0.1, 1000.0, 1.2, 1.0]);
+        dispatch.settings[5] = 1000.0_f32.to_bits();
+        dispatch.settings[6] = 0.1_f32.to_bits();
+        assert_eq!(frame_inputs(&dispatch, 0x2b).camera, [0.1, 1000.0, 1.2, 1.0]);
         assert_eq!(frame.flags, 0x2b);
         assert_eq!(frame.depth_desc, [1; 8]);
         assert_eq!(frame.motion_desc, [2; 8]);
