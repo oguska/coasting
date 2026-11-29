@@ -1,6 +1,6 @@
 //! Live translucent rounded-corner TrueType statistics HUD (`VICTORY_PANEL=1` or
 //! `VICTORY_PANEL=compact`; `F3` hides/shows, `Shift+F3` toggles compact mode,
-//! `Ctrl+F3` cycles the display size).
+//! `Shift+1` through `Shift+4` select the display size).
 //!
 //! Renders real anti-aliased monospace TrueType text (`DejaVu Sans Mono` via GDI
 //! into a 32-bit memory DIB) and alpha-blends it at the **top-right** corner of
@@ -22,7 +22,7 @@ use windows::core::{PCSTR, PCWSTR, s, w};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_F3, VK_SHIFT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_SHIFT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
@@ -114,9 +114,19 @@ fn last_visible_cell() -> &'static AtomicU8 {
 
 fn poll_hotkeys() {
     static DOWN: AtomicBool = AtomicBool::new(false);
-    // SAFETY: plain Windows key-state query.
+    static SIZE_DOWN: AtomicU8 = AtomicU8::new(0);
+    // SAFETY: plain Windows key-state queries for F3, Shift, and digits 1–4.
     let down = unsafe { GetAsyncKeyState(i32::from(VK_F3)) } < 0;
-    if DOWN.swap(down, Ordering::Relaxed) || !down {
+    let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) } < 0;
+    let mut keys = 0u8;
+    for i in 0..4 {
+        if unsafe { GetAsyncKeyState(i32::from(b'1') + i) } < 0 {
+            keys |= 1 << i;
+        }
+    }
+    let pressed = keys & !SIZE_DOWN.swap(keys, Ordering::Relaxed);
+    let f3_pressed = !DOWN.swap(down, Ordering::Relaxed) && down;
+    if !f3_pressed && !(shift && pressed != 0) {
         return;
     }
     let mut process = 0;
@@ -125,14 +135,14 @@ fn poll_hotkeys() {
     if process != std::process::id() {
         return;
     }
-    // SAFETY: plain modifier query.
-    let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) } < 0;
-    // SAFETY: plain modifier query.
-    let control = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) } < 0;
+    if shift && pressed != 0 {
+        SCALE.store(pressed.trailing_zeros() as u8, Ordering::Relaxed);
+    }
+    if !f3_pressed {
+        return;
+    }
     let cur = mode_cell().load(Ordering::Relaxed);
-    if control {
-        SCALE.store((SCALE.load(Ordering::Relaxed) + 1) % 3, Ordering::Relaxed);
-    } else if shift {
+    if shift {
         let next = if cur == MODE_COMPACT { MODE_FULL } else { MODE_COMPACT };
         mode_cell().store(next, Ordering::Relaxed);
         last_visible_cell().store(next, Ordering::Relaxed);
@@ -614,7 +624,7 @@ impl GdiSurface {
             },
             if s.um_on { COL_GREEN } else { COL_RED },
         );
-        self.text(self.font_reg, c1 + 3, r(13) + 1, col_w, "Ctrl+F3 size  Shift+F3 mode", COL_DIM);
+        self.text(self.font_reg, c1 + 3, r(13) + 1, col_w, "Shift+1-4 size  Shift+F3 mode", COL_DIM);
 
         // ── Column 2: GPU & VRAM ──
         let gpu_idle = (s.c[1] / 1e3).min(s.ms);
@@ -1058,7 +1068,7 @@ impl Panel {
             gpu.update(snapshot);
         }
 
-        let scale: f32 = match SCALE.load(Ordering::Relaxed) { 1 => 1.5, 2 => 2.0, _ => 1.0 };
+        let scale: f32 = match SCALE.load(Ordering::Relaxed) { 1 => 1.5, 2 => 2.0, 3 => 2.5, _ => 1.0 };
         let scale = scale.min(width.saturating_sub(MARGIN_RIGHT as u32 * 2).max(1) as f32 / gpu.w as f32)
             .min(height.saturating_sub(MARGIN_TOP as u32 * 2).max(1) as f32 / gpu.h as f32);
         let draw_w = (gpu.w as f32 * scale).max(1.0) as u32;
