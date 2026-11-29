@@ -1,3 +1,27 @@
+diff --git a/libs/vkd3d/command.c b/libs/vkd3d/command.c
+--- a/libs/vkd3d/command.c
++++ b/libs/vkd3d/command.c
+@@ -23481,6 +23481,20 @@ struct d3d12_command_list *d3d12_command_list_from_iface(ID3D12CommandList *iface)
+             iface->lpVtbl == (struct ID3D12CommandListVtbl *)&d3d12_command_list_vtbl_embedded_128_16 ||
+             iface->lpVtbl == (struct ID3D12CommandListVtbl *)&d3d12_command_list_vtbl_embedded_default;
+ 
++    /* The frame recorder copies the table in place on the native object.
++     * All native variants share these methods, which the recorder leaves
++     * untouched. Their implementation requires the native object layout;
++     * this does not support a separate COM proxy object. */
++    if (!is_valid)
++    {
++        const struct ID3D12CommandListVtbl *native =
++                (const struct ID3D12CommandListVtbl *)&d3d12_command_list_vtbl_default;
++        is_valid = iface->lpVtbl->QueryInterface == native->QueryInterface
++                && iface->lpVtbl->AddRef == native->AddRef
++                && iface->lpVtbl->Release == native->Release
++                && iface->lpVtbl->GetType == native->GetType;
++    }
++
+     if (!is_valid)
+         return NULL;
+ 
 diff --git a/libs/vkd3d/device.c b/libs/vkd3d/device.c
 index 08b9e266..2041ac09 100644
 --- a/libs/vkd3d/device.c

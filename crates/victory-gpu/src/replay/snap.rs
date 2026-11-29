@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::File;
 use std::os::windows::fs::FileExt;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -291,9 +291,9 @@ struct CpuBuffer {
     kept: Vec<u8>,
 }
 
-// SAFETY: the mapping is of a buffer the struct holds.
+// SAFETY: capture holds the resource while this mapping is in use.
 unsafe impl Send for CpuBuffer {}
-// SAFETY: as above; the mapping is only read.
+// SAFETY: capture only reads the mapping, through fault-safe copies.
 unsafe impl Sync for CpuBuffer {}
 
 struct Capture {
@@ -737,6 +737,7 @@ impl Capture {
         let next = AtomicUsize::new(0);
         let out: std::sync::Mutex<Vec<Delta>> = std::sync::Mutex::default();
         let failed: std::sync::Mutex<Option<std::io::Error>> = std::sync::Mutex::default();
+        let missing = AtomicBool::new(false);
         let threads = std::thread::available_parallelism()
             .map_or(4, |n| n.get() / 2)
             .clamp(1, 16)
@@ -746,17 +747,24 @@ impl Capture {
             for _ in 0..threads {
                 scope.spawn(|| {
                     let mut mine = Vec::new();
+                    let mut snapshot = vec![0u8; CHUNK];
                     loop {
                         let i = next.fetch_add(1, Ordering::Relaxed);
                         let Some(&(b, at, len)) = chunks.get(i) else {
                             break;
                         };
-                        // SAFETY: a chunk of the buffer's memory (it may
-                        // change meanwhile: what is kept is what was read)
-                        // and of what is kept, which no other thread has.
-                        let runs = unsafe {
-                            changed_runs(buffers[b].live.add(at), kept[b].0.add(at), len)
+                        // SAFETY: this chunk of the kept buffer belongs to
+                        // this thread. Reads of the mapping may fail.
+                        let (runs, whole) = unsafe {
+                            changed_runs(
+                                buffers[b].live.wrapping_add(at),
+                                kept[b].0.add(at),
+                                &mut snapshot[..len],
+                            )
                         };
+                        if !whole {
+                            missing.store(true, Ordering::Relaxed);
+                        }
                         for (from, to) in runs {
                             // SAFETY: as above.
                             let bytes = unsafe {
@@ -780,6 +788,9 @@ impl Capture {
         });
         if let Some(e) = lock(&failed).take() {
             return Err(e.into());
+        }
+        if missing.load(Ordering::Relaxed) {
+            r.problem("some CPU-visible buffer contents could not be read and are missing from the capture");
         }
         let mut out = out.into_inner().unwrap_or_else(|e| e.into_inner());
         out.sort_by_key(|d| (d.res, d.at));
@@ -1253,22 +1264,32 @@ fn write_at(file: &File, mut bytes: &[u8], mut at: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Compares `len` bytes at `live` with those at `kept`, page by page, brings
-/// the changed ones in `kept` up to date, and answers their runs.
+/// Compares the readable bytes at `live` with `kept`, in page-sized pieces.
+/// Unreadable pieces leave `kept` alone; the boolean says whether all were
+/// read. The bytes used for comparison are also those copied into `kept`.
 ///
 /// # Safety
-/// Both are `len` bytes; `kept` is the caller's alone.
-unsafe fn changed_runs(live: *const u8, kept: *mut u8, len: usize) -> Vec<(usize, usize)> {
+/// `kept` holds `snapshot.len()` bytes belonging only to the caller. `live`
+/// names title memory, which may be inaccessible or change while it is read.
+unsafe fn changed_runs(live: *const u8, kept: *mut u8, snapshot: &mut [u8]) -> (Vec<(usize, usize)>, bool) {
     let mut runs: Vec<(usize, usize)> = Vec::new();
+    let mut whole = true;
+    let len = snapshot.len();
+    let complete = crate::host::read_there(live, snapshot) == len;
     let mut at = 0;
     while at < len {
-        let n = PAGE.min(len - at);
-        // SAFETY: the caller's.
+        let src = live.wrapping_add(at);
+        let n = (PAGE - src.addr() % PAGE).min(len - at);
+        if !complete && !crate::host::read_into(src, &mut snapshot[at..at + n]) {
+            whole = false;
+            at += n;
+            continue;
+        }
+        // SAFETY: this part of kept belongs only to the caller.
         unsafe {
-            let same = std::slice::from_raw_parts(live.add(at), n)
-                == std::slice::from_raw_parts(kept.add(at), n);
-            if !same {
-                std::ptr::copy_nonoverlapping(live.add(at), kept.add(at), n);
+            let old = std::slice::from_raw_parts_mut(kept.add(at), n);
+            if old != &snapshot[at..at + n] {
+                old.copy_from_slice(&snapshot[at..at + n]);
                 match runs.last_mut() {
                     Some(last) if last.1 == at => last.1 = at + n,
                     _ => runs.push((at, at + n)),
@@ -1277,7 +1298,7 @@ unsafe fn changed_runs(live: *const u8, kept: *mut u8, len: usize) -> Vec<(usize
         }
         at += n;
     }
-    runs
+    (runs, whole)
 }
 
 #[cfg(test)]
@@ -1286,22 +1307,66 @@ mod tests {
 
     #[test]
     fn changes_are_found_by_page() {
-        let mut live = vec![0u8; 5 * PAGE + 100];
+        let mut live = vec![0u8; 6 * PAGE + 100];
         let mut kept = live.clone();
+        // Align the mapping, so each change is grouped into the page that
+        // contains it even when the allocator gives the vectors an offset.
+        let offset = live.as_ptr().addr().wrapping_neg() % PAGE;
         let find = |live: &[u8], kept: &mut [u8]| {
             // SAFETY: two arrays of one length.
-            unsafe { changed_runs(live.as_ptr(), kept.as_mut_ptr(), live.len()) }
+            unsafe { changed_runs(live.as_ptr(), kept.as_mut_ptr(), &mut vec![0; live.len()]) }
         };
-        assert!(find(&live, &mut kept).is_empty());
+        let (live, kept) = (&mut live[offset..offset + 5 * PAGE + 100], &mut kept[offset..offset + 5 * PAGE + 100]);
+        assert_eq!(find(live, kept), (vec![], true));
         live[PAGE + 5] = 1;
         live[2 * PAGE] = 2;
         live[5 * PAGE + 99] = 3;
         assert_eq!(
-            find(&live, &mut kept),
-            [(PAGE, 3 * PAGE), (5 * PAGE, 5 * PAGE + 100)]
+            find(live, kept),
+            (vec![(PAGE, 3 * PAGE), (5 * PAGE, 5 * PAGE + 100)], true)
         );
         assert_eq!(live, kept);
-        assert!(find(&live, &mut kept).is_empty());
+        assert_eq!(find(live, kept), (vec![], true));
+    }
+
+    #[test]
+    fn inaccessible_pages_leave_the_baseline_and_can_be_read_later() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+
+        // SAFETY: reserve three pages, committing only the first and third.
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE, PAGE_READWRITE).cast::<u8>();
+            assert!(!base.is_null());
+            assert_eq!(VirtualAlloc(base.cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), base.cast());
+            assert_eq!(VirtualAlloc(base.add(2 * PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), base.add(2 * PAGE).cast());
+            std::ptr::write_bytes(base, 1, PAGE);
+            std::ptr::write_bytes(base.add(2 * PAGE), 3, PAGE);
+            let mut kept = vec![0x77; 3 * PAGE - 19];
+            let mut snapshot = vec![0; kept.len()];
+            let (runs, whole) = changed_runs(base.add(19), kept.as_mut_ptr(), &mut snapshot);
+            assert!(!whole);
+            assert_eq!(runs, [(0, PAGE - 19), (2 * PAGE - 19, 3 * PAGE - 19)]);
+            assert!(kept[..PAGE - 19].iter().all(|&b| b == 1));
+            assert!(kept[PAGE - 19..2 * PAGE - 19].iter().all(|&b| b == 0x77));
+            assert!(kept[2 * PAGE - 19..].iter().all(|&b| b == 3));
+
+            assert_eq!(VirtualAlloc(base.add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE), base.add(PAGE).cast());
+            std::ptr::write_bytes(base.add(PAGE), 2, PAGE);
+            let (runs, whole) = changed_runs(base.add(19), kept.as_mut_ptr(), &mut snapshot);
+            assert!(whole);
+            assert_eq!(runs, [(PAGE - 19, 2 * PAGE - 19)]);
+            assert!(kept[PAGE - 19..2 * PAGE - 19].iter().all(|&b| b == 2));
+            // A formerly readable page can disappear before the next read.
+            assert_ne!(VirtualFree(base.add(PAGE).cast(), PAGE, MEM_DECOMMIT), 0);
+            std::ptr::write_bytes(base.add(2 * PAGE), 4, PAGE);
+            let (runs, whole) = changed_runs(base.add(19), kept.as_mut_ptr(), &mut snapshot);
+            assert!(!whole);
+            assert_eq!(runs, [(2 * PAGE - 19, 3 * PAGE - 19)]);
+            assert!(kept[PAGE - 19..2 * PAGE - 19].iter().all(|&b| b == 2));
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
+        }
     }
 
     #[test]

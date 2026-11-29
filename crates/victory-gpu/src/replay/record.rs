@@ -2735,6 +2735,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn list_hook_preserves_native_identity_methods() {
+        let mut table = [1; hook::SLOTS];
+        list_table(&mut table);
+        for slot in [
+            0, // QueryInterface
+            1, // AddRef
+            2, // Release
+            method!(ID3D12CommandList_Vtbl.GetType),
+        ] {
+            assert_eq!(table[slot], 1, "native identity slot {slot} changed");
+        }
+        assert_ne!(table[method!(ID3D12GraphicsCommandList_Vtbl.Close)], 1);
+    }
+
+    #[test]
     fn when_to_record() {
         assert_eq!(parse_at("120"), At::Seconds(120.0));
         assert_eq!(parse_at(" 1.5 "), At::Seconds(1.5));
