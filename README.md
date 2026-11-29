@@ -178,6 +178,9 @@ After your first gameplay session, warm the recorded host pipelines once to cut 
 
 ### Fix and validation order
 
+Run the diagnostic captures (Popwatch, visual replay, levels trace) with the
+options in [diagnostic.md](diagnostic.md).
+
 1. **[VRAM fragmentation](https://github.com/oguska/coasting/issues/1):** The allocator prefers eligible partial heaps to empty ones. The free-byte counter excludes pieces still in their five-second reuse delay; it is not a measure of the largest contiguous hole. Compare pool MiB, peak VRAM and evictions on the same five-minute drive.
 2. **[Streaming](https://github.com/oguska/coasting/issues/2) and [driving dips](https://github.com/oguska/coasting/issues/5):** Correlate missing mips with evictions. Release builds no longer collect the indirect-argument address histogram on every draw; use `diag` for that breakdown. Compare individual frame times, not percentiles of interval-average FPS.
 3. **[On-demand levels](https://github.com/oguska/coasting/issues/6):** Keep disabled by default. For an explicit loading trial, `VICTORY_LEVELS_BATCH_MB=64` caps new title-upload mappings across unfinished submissions; it does not cap all RADV memory. `VICTORY_LEVELS_TRACE=1` records payload size, mapping calls and submission depth. Compare using the same save before reconsidering the default.
