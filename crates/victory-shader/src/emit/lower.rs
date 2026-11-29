@@ -9733,6 +9733,15 @@ impl<'a> Lower<'a> {
                     floor
                 };
                 let converted = self.s.m.cast(c, Cast::FpToSi, rounded, self.s.t.i32);
+                // RDNA 2 saturates: an outside value, infinity included, takes its
+                // range end, where the target's conversion is undefined.  The
+                // ordered compares skip NaN, which the select below answers.
+                let too_high = self.s.m.f32(2147483648.0f32.to_bits());
+                let too_low = self.s.m.f32((-2147483648.0f32).to_bits());
+                let over = self.s.m.cmp(c, pred::OGE, rounded, too_high);
+                let under = self.s.m.cmp(c, pred::OLT, rounded, too_low);
+                let converted = self.s.m.select(c, over, magnitude_mask, converted);
+                let converted = self.s.m.select(c, under, sign, converted);
                 // gfx1036 measurements in Marvisak/VIctory#605 give signed saturation for NaN.
                 let magnitude = self.s.m.bin(c, Bin::And, bits, magnitude_mask);
                 let infinity = self.s.m.i32(f32::INFINITY.to_bits());
