@@ -26,17 +26,17 @@ https://dai.ly/k3zCy3ZLP40qDINcoCS
 ### Test Hardware (Reference Setup)
 | Component | Specification |
 |-----------|---------------|
-| **OS / Kernel** | CachyOS Linux (`7.3.5-2-cachyos`) |
+| **OS / Kernel** | CachyOS Linux (`7.3.6-3-cachyos`) |
 | **CPU** | Intel Core i7-13700KF (16 cores / 16 threads, HT off — 8P + 8E) |
 | **RAM** | 32 GiB DDR5 (31 GiB usable) |
 | **GPU** | AMD Radeon RX 9070 XT 16 GB (RDNA 4 / `GFX1201`, **ReBAR enabled**) |
 | **Runtime** | **Proton** (`proton-cachyos-slr`, `WINEFSYNC=1`), `vkd3d-proton`, patched Mesa RADV `26.3.1` (`patches/mesa.patch`, `RADV_LAZY_L2_WRITEBACK=1`) |
-| **Build & Settings** | **Release build** (`-C target-cpu=x86-64-v3`), `2560x1440` UI (`VICTORY_OUTPUT=2560x1440`), Xbox Series X profile, RT OFF, Frame Gen OFF, `VICTORY_NAN_GUARD=1 VICTORY_EARLY_DEPTH=1`, dense city save |
+| **Build & Settings** | **Release build**; the latest log does not record all runtime settings |
 
-### Measured Results (Dense City Gameplay)
-- **Median FPS**: **39.5 FPS** (`N=52` intervals: **min 26.4**, **p10 33.8**, **median 39.5**, **p90 46.2**, **max 124.2 FPS**; lighter/stationary scene: **46.1 FPS** median).
-- **VRAM Usage**: **12.0 – 12.3 GiB / 15.4 GiB** (~78–80% steady state, >3 GiB headroom, **0** texture `no-room` stalls, **0** crashes / GPUVM faults).
-- **Unified Memory Overhead**: **0.0 ms** GPU→CPU copy-back, **0.1–0.2 MB/frame** buffer copies.
+### Measured Results (Latest Logged Run)
+- **Native FPS**: **28.0 FPS median** (19 approximately five-second intervals, **19.4–30.8 FPS**), from `local/run/play-20261129-224346.log` on 2026-11-29. The first five startup intervals are excluded; scene and frame-generation settings are not established by the log. These are interval averages, not per-frame percentiles.
+- **Copy overhead**: The same intervals report **0.0 ms/frame** GPU→CPU copy-back and approximately **0.1 MB/frame** buffer copies, rounded by the logger.
+- The previous VRAM and stability figures are not retained here: the latest log does not establish a comparable steady-state VRAM range or prove the absence of crashes or GPU faults.
 
 ---
 
@@ -128,7 +128,7 @@ results may vary with the game build and scene.
 
 ## Troubleshooting (Setup & Low FPS)
 
-- **Low FPS (10–20 FPS instead of 35–45 FPS)**:
+- **Low FPS**:
   1. Make sure you are running the **`release`** binary (`target/.../release/victory.exe`), NOT `diag`. Check the `Runtime: ... | Binary: ...` line printed by `./run.sh play`.
   2. Make sure **Proton** is being used (check `Runtime:` output; if it says `/usr/bin/wine`, install Proton-CachyOS / GE-Proton or set `PROTON=/path/to/proton` in `run.conf`).
   3. Confirm **Resizable BAR (ReBAR / Above 4G Decoding)** is enabled in BIOS.
