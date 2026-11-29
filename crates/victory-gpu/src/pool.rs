@@ -226,6 +226,10 @@ pub(crate) struct Piece {
 struct Block<B> {
     memory: B,
     free: Ranges,
+    /// The bytes taken from it and not yet given back: the idle sweep lets
+    /// go of copies in the sparsest blocks first, so those can empty and be
+    /// retired with the free holes they hold committed.
+    live: u64,
     /// The end of the highest piece ever taken: above it the memory is as
     /// it was made (zeros).
     used_to: u64,
@@ -347,6 +351,7 @@ impl<B: Clone> Pool<B> {
         }
         let block = self.blocks[i].as_mut()?;
         self.available -= len;
+        block.live += len;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
@@ -374,12 +379,15 @@ impl<B: Clone> Pool<B> {
                 self.blocks.len() - 1
             }
         };
-        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), live: 0, used_to: 0, made, since: crate::host::now_ms() });
         self.available += BLOCK;
         i
     }
 
     fn give(&mut self, piece: Piece, now: u64) {
+        if let Some(block) = self.blocks[piece.block].as_mut() {
+            block.live = block.live.saturating_sub(piece.len);
+        }
         self.resting.push_back((now + REST, piece));
     }
 
@@ -428,6 +436,12 @@ impl<B: Clone> Pool<B> {
     fn blocks(&self) -> usize {
         self.blocks.iter().flatten().count()
     }
+
+    /// The bytes taken from each block and not yet given back, `0` for a
+    /// block let go.
+    fn live_bytes(&self) -> Vec<u64> {
+        self.blocks.iter().map(|b| b.as_ref().map_or(0, |b| b.live)).collect()
+    }
 }
 
 /// A mapped upload buffer's memory.
@@ -447,6 +461,29 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
 pub(crate) fn texture_room() -> u64 {
     lock(&TEXTURES).available
 }
+
+/// The bytes still taken from each block of textures, in their order in the
+/// pool: with [`block_of`], how the idle sweep chooses what to let go — from
+/// the sparsest blocks first, so those empty and are retired with the free
+/// holes they hold committed (2 to 4 GiB of them over a long drive: issue 1).
+pub(crate) fn block_occupancy() -> Vec<u64> {
+    lock(&TEXTURES).live_bytes()
+}
+
+/// The block `texture` was cut from (`None`: a texture with memory of its
+/// own). Read back from private data of plain bytes, unlike [`RECLAIM_KEY`]
+/// which carries the piece itself with the texture's last reference.
+pub(crate) fn block_of(texture: &ID3D12Resource) -> Option<usize> {
+    let mut bytes = [0u8; 4];
+    let mut size = 4;
+    // SAFETY: a live texture, and 4 bytes of room it may write.
+    unsafe { texture.GetPrivateData(&BLOCK_KEY, &mut size, Some(bytes.as_mut_ptr().cast())) }.ok()?;
+    (size == 4).then(|| u32::from_ne_bytes(bytes) as usize)
+}
+
+/// The block a pooled texture lies in, in 4 bytes of private data: see
+/// [`block_of`]. Its own key, next to [`RECLAIM_KEY`].
+const BLOCK_KEY: GUID = GUID::from_u128(0x9d2b4a17_3c8e_4f6a_b1e5_2a7f96c4d803);
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
 pub(crate) fn memory() -> [u64; 2] {
@@ -730,6 +767,11 @@ fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
             std::mem::forget(object);
         }
     }
+    let block = piece.block as u32;
+    // SAFETY: a live texture; SetPrivateData copies these 4 bytes. Not
+    // saying so is no loss: the idle sweep then ranks this texture with
+    // those of a memory of their own (last), and still lets it go in time.
+    unsafe { texture.SetPrivateData(&BLOCK_KEY, 4, Some(std::ptr::from_ref(&block).cast())) }.ok();
 }
 
 /// A texture of `desc` (no target, depth or unordered access) in a block;
@@ -905,6 +947,29 @@ mod tests {
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
         assert_eq!(pool.available, 0);
+    }
+
+    #[test]
+    fn live_bytes_show_how_full_each_block_is() {
+        let mut pool: Pool<u32> = Pool::new(SPARE);
+        let (a, _, _) = pool.take(30 << 20, 1, 0, || Some(1)).unwrap();
+        let (b, _, _) = pool.take(30 << 20, 1, 0, || Some(1)).unwrap();
+        let (c, _, _) = pool.take(30 << 20, 1, 0, || Some(2)).unwrap();
+        assert_eq!(pool.live_bytes(), [60 << 20, 30 << 20]);
+        // Given back: counted out at once, though the piece rests before it
+        // is free (the sweep ranks on this: the sparsest block drains first).
+        pool.give(a, 0);
+        pool.give(b, 0);
+        assert_eq!(pool.live_bytes(), [0, 30 << 20]);
+        // The next piece goes where a hole is already: the block that just
+        // gave its pieces back, before one that still holds live bytes.
+        let (d, _, _) = pool.take(2 << 20, 1, 0, || Some(3)).unwrap();
+        assert_eq!(pool.live_bytes(), [2 << 20, 30 << 20]);
+        pool.give(c, 0);
+        pool.give(d, 0);
+        pool.reclaim(REST, 0, true);
+        assert_eq!(pool.blocks(), 0);
+        assert_eq!(pool.live_bytes(), [0, 0]);
     }
 
     #[test]

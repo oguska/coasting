@@ -882,7 +882,11 @@ fn log_memory() {
     );
     {
         let [textures, staging] = pool;
-        tracing::info!("memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures, {staging} MB of their staging buffers");
+        let holes = crate::pool::texture_room() >> 20;
+        tracing::info!(
+            "memory in blocks (VICTORY_TEXTURE_POOL=0 turns them off): {textures} MB of textures \
+             ({holes} MB of them free in their holes), {staging} MB of their staging buffers"
+        );
     }
     let targets = crate::resource::targets_census();
     tracing::info!(

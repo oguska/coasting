@@ -1220,12 +1220,22 @@ pub(crate) struct HostTexture {
     /// The texture's flags (asked once: the runtime takes 100 ns to say, and
     /// every texture of every draw is asked about).
     flags: u32,
+    /// The block of [`crate::pool`] it was cut from ([`crate::pool::block_of`];
+    /// [`NO_BLOCK`]: a texture with memory of its own): the idle sweep lets
+    /// go of the copies in the sparsest blocks first, so those can empty and
+    /// be retired with the free holes they hold committed.
+    pool_block: usize,
 }
 
 /// What a host copy was filled with last: the first level of it and the
 /// hash of the title memory it was read from.
 #[cfg(windows)]
 pub(crate) type Holds = std::sync::Mutex<Option<(u32, crate::texture::Digest)>>;
+
+/// [`HostTexture::pool_block`] of a texture with a memory of its own: the
+/// idle sweep lets those go after every copy that lies in a block.
+#[cfg(windows)]
+const NO_BLOCK: usize = usize::MAX;
 
 /// [`HostTexture::serial`] of the last one made.
 #[cfg(windows)]
@@ -1270,6 +1280,10 @@ struct Hosted {
     wanted: std::sync::atomic::AtomicU32,
     /// The next host copy takes the place of one with fewer levels.
     grown: std::sync::atomic::AtomicBool,
+    /// The block of [`crate::pool`] the host copy in `made` lies in
+    /// ([`NO_BLOCK`]: none or none made now): [`let_go_idle`] drains the
+    /// sparsest blocks first, so their free holes go with the heap.
+    pool_block: std::sync::atomic::AtomicUsize,
 }
 
 /// Whether a texture the title places in memory is read, kept and uploaded
@@ -1931,6 +1945,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
             KINDS[5].fetch_add(host.bytes, Relaxed);
         }
         KINDS[6].fetch_add(1, Relaxed);
+        r.host.pool_block.store(host.pool_block, Relaxed);
         *made = Some((std::sync::Arc::new(host), twin));
         // Slots the title wrote with views of it while it had no host copy
         // are made before the next submission runs.
@@ -2363,6 +2378,20 @@ fn sweep_batch(all: &std::collections::BTreeSet<usize>, from: usize, limit: usiz
     batch.take(limit).copied()
 }
 
+/// The idle sweep's middle ranking: the bytes the pool block a host copy
+/// lies in still holds. Above every block lies [`NO_BLOCK_RANK`], the rank
+/// of a copy with a memory of its own: letting it go retires no heap. A
+/// block holds 64 MiB at most, so a rank never reaches the protected bit.
+#[cfg(windows)]
+fn block_rank(live: &[u64], block: usize) -> u64 {
+    live.get(block).copied().unwrap_or(NO_BLOCK_RANK)
+}
+
+/// The rank above every block's live bytes, under the protected bit:
+/// `u64::MAX >> 33`, so a rank shifted by 32 leaves bit 63 clear.
+#[cfg(windows)]
+const NO_BLOCK_RANK: u64 = u64::MAX >> 33;
+
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
@@ -2415,15 +2444,20 @@ pub(crate) fn let_go_idle() {
         KINDS[1].load(Relaxed)/4
     } else { 0 };
     if most != u64::MAX {
+        // The bytes each block of textures still holds: a copy goes from the
+        // sparsest block first, so that block can empty and be retired with
+        // the free holes it holds committed (2 to 4 GiB over a long drive).
+        // A copy with a memory of its own frees no block: those come last.
+        // Within a rank: the longest idle first, as before.
+        let live = crate::pool::block_occupancy();
         for &at in all.iter() {
             // SAFETY: as below.
             let r = unsafe { &*(at as *const Resource) };
             let used = r.host.used.load(Relaxed);
             if used != 0 && fills(&r.desc) && crate::host::long_ago(used, idle_ms, IDLE_FRAMES) {
                 let second = protected && r.host.protect_to.load(Relaxed) > age;
-                // Hottest tier last. Hard limit, pins and age check stay the
-                // same, even if every eligible entry has refaulted recently.
-                by_age.push(((u64::from(second) << 32) | (used & 0xffff_ffff), at));
+                let rank = block_rank(&live, r.host.pool_block.load(Relaxed));
+                by_age.push(((u64::from(second) << 63) | (rank << 32) | (used & 0xffff_ffff), at));
             }
         }
         by_age.sort_unstable();
@@ -2493,6 +2527,7 @@ pub(crate) fn let_go_idle() {
                     if protected { r.host.used.store(0, Relaxed); }
                 }
                 r.host.gone.store(true, Relaxed);
+                r.host.pool_block.store(NO_BLOCK, Relaxed);
                 made.take()
             } else {
                 None
@@ -2680,6 +2715,7 @@ impl HostTexture {
         let bytes = host_bytes(&texture);
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
+        let pool_block = crate::pool::block_of(&texture).unwrap_or(NO_BLOCK);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
@@ -2696,6 +2732,7 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            pool_block,
         }
     }
 
@@ -2723,6 +2760,7 @@ impl HostTexture {
             prefill: Default::default(),
             prefilled: Default::default(),
             flags,
+            pool_block: NO_BLOCK,
         }
     }
 }
@@ -3122,6 +3160,7 @@ fn hand_out_resource(
             placed: std::sync::atomic::AtomicBool::new(false),
             wanted: std::sync::atomic::AtomicU32::new(u32::MAX),
             grown: std::sync::atomic::AtomicBool::new(false),
+            pool_block: std::sync::atomic::AtomicUsize::new(NO_BLOCK),
         },
     });
     // The host copy waits for the texture's first use ([`Hosted`]).
@@ -3744,6 +3783,25 @@ pub(crate) fn test_buffer(width: u64) -> This {
 mod tests {
     use super::*;
     use crate::object::slot;
+
+    /// The idle sweep drains the sparsest block first, a texture with a
+    /// memory of its own last, the protected ones after all — and a rank
+    /// never reaches the protected bit.
+    #[cfg(windows)]
+    #[test]
+    fn the_sweep_drains_the_sparsest_block_first() {
+        let live = [60u64 << 20, 2 << 20];
+        let (sparse, full, own) =
+            (block_rank(&live, 1), block_rank(&live, 0), block_rank(&live, NO_BLOCK));
+        assert!(sparse < full, "the sparsest block first: {sparse} < {full}");
+        assert!(full < own, "a texture of its own memory, whose holes retire no heap, after it");
+        assert!(own << 32 < 1u64 << 63, "the rank leaves the protected bit to `second`");
+        let key = |second: bool, rank: u64, used: u64| {
+            (u64::from(second) << 63) | (rank << 32) | (used & 0xffff_ffff)
+        };
+        assert!(key(false, own, 7) < key(true, sparse, 1), "a protected copy waits for the rest");
+        assert!(key(false, full, 3) < key(false, full, 9), "within a rank: the longest idle first");
+    }
 
     #[test]
     fn a8_unorm_is_not_in_the_r8_typeless_family() {

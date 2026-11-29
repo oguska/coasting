@@ -189,7 +189,7 @@ results may vary with the game build and scene.
 
 ## Current Known Issues
 
-- **High VRAM over long sessions (64 MiB texture pool fragmentation)**: After 5+ minutes of driving, fragmented free holes inside 64 MiB texture pool heaps can hold 2–4+ GiB of committed VRAM and trigger aggressive eviction.
+- **High VRAM over long sessions (64 MiB texture pool fragmentation)**: After 5+ minutes of driving, fragmented free holes inside 64 MiB texture pool heaps can hold 2–4+ GiB of committed VRAM and trigger aggressive eviction. The idle sweep now lets go of copies from the sparsest pool blocks first, so those blocks empty and are retired with their holes; the memory line shows `MB of them free in their holes` to watch it work. Treat as a mitigation until validated on the five-minute drive (pool MiB, peak VRAM, eviction counts).
 - **Texture streaming pop-in & ground flickering**: High-speed driving and rapid camera movement can still show texture pop-in and occasional ground texture flickering while mip levels stream/evict.
 - **Short-range / player-following shadows (RT OFF)**: With ray tracing disabled (`VICTORY_BVH_BUILDER=0`), shadows render within a limited radius around the player and pop in as you move.
 - **Frame generation shadow ghosting**: Moving traffic shadows can leave trails with FG on, even when FSR upscaling alone is clean. Camera near/far handling was updated, but its effect on this issue has not yet been verified in gameplay.
