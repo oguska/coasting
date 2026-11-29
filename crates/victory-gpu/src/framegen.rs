@@ -23,6 +23,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Graphics::Direct3D12::{
@@ -243,6 +244,50 @@ struct Providers {
 
 static API: OnceLock<Api> = OnceLock::new();
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+// NaN represents an unavailable measurement; zero FPS is a valid sample.
+const NO_DISPLAY_FPS: u64 = f64::NAN.to_bits();
+static DISPLAY_FPS: AtomicU64 = AtomicU64::new(NO_DISPLAY_FPS);
+
+/// Proxy display presents per second, including generated and native frames.
+pub(crate) fn display_fps() -> Option<f64> {
+    if !active() {
+        return None;
+    }
+    let fps = f64::from_bits(DISPLAY_FPS.load(Ordering::Relaxed));
+    fps.is_finite().then_some(fps)
+}
+
+#[derive(Default)]
+struct DisplayMeter {
+    baseline: Option<(u32, Instant)>,
+}
+
+impl DisplayMeter {
+    fn sample(&mut self, count: u32, now: Instant) -> Option<f64> {
+        let Some((previous, start)) = self.baseline else {
+            self.baseline = Some((count, now));
+            return None;
+        };
+        // A decreasing counter is a reset (or wrap); start a fresh interval.
+        let Some(delta) = count.checked_sub(previous) else {
+            self.baseline = Some((count, now));
+            return None;
+        };
+        let Some(elapsed) = now.checked_duration_since(start) else {
+            return None;
+        };
+        if elapsed < Duration::from_millis(500) {
+            return None;
+        }
+        self.baseline = Some((count, now));
+        Some(f64::from(delta) / elapsed.as_secs_f64())
+    }
+
+    fn reset(&mut self) {
+        self.baseline = None;
+        DISPLAY_FPS.store(NO_DISPLAY_FPS, Ordering::Relaxed);
+    }
+}
 
 /// Whether frame generation is actively doubling frames on the presenter right now.
 pub(crate) fn active() -> bool {
@@ -476,6 +521,7 @@ pub(crate) struct Presentation {
     continuous: u64,
     last_frame: u64,
     base_presents: u32,
+    display_meter: DisplayMeter,
     logged: bool,
     last_logged_gen: u64,
     first_gen_at: Option<std::time::Instant>,
@@ -488,6 +534,8 @@ pub(crate) struct Presentation {
 
 impl Drop for Presentation {
     fn drop(&mut self) {
+        self.display_meter.reset();
+        ACTIVE.store(false, Ordering::Relaxed);
         for (tex, _) in self.hudless_ring.drain(..) {
             crate::host::retire_resource(tex);
         }
@@ -564,6 +612,7 @@ impl Presentation {
                 continuous: 0,
                 last_frame: 0,
                 base_presents: 0,
+                display_meter: DisplayMeter::default(),
                 logged: false,
                 last_logged_gen: 0,
                 first_gen_at: None,
@@ -684,6 +733,7 @@ impl Presentation {
     /// Frame generation off for the coming presents (another size, or no
     /// upscaled frame): waits for the proxy's queued frames.
     pub(crate) fn disable(&mut self, chain: &IDXGISwapChain3) {
+        self.display_meter.reset();
         if !self.armed {
             return;
         }
@@ -884,6 +934,17 @@ impl Presentation {
             tracing::warn!(error, "FidelityFX frame generation: generating failed; off");
             self.disable(chain);
         } else {
+            // `presented` is called only after a successful proxy Present.
+            // A failed counter query must not advance the sampling baseline.
+            // SAFETY: the proxy swap chain is live.
+            if let Ok(count) = unsafe { chain.GetLastPresentCount() } {
+                if self.display_meter.baseline.is_some_and(|(previous, _)| count < previous) {
+                    DISPLAY_FPS.store(NO_DISPLAY_FPS, Ordering::Relaxed);
+                }
+                if let Some(fps) = self.display_meter.sample(count, Instant::now()) {
+                    DISPLAY_FPS.store(fps.to_bits(), Ordering::Relaxed);
+                }
+            }
             let generated = g.generated.load(Ordering::Relaxed);
             if generated >= 1 && self.first_gen_at.is_none() {
                 self.first_gen_at = Some(std::time::Instant::now());
@@ -934,6 +995,29 @@ fn read(list: &HostList, copy: &Arc<HostTexture>, description: [u32; 8]) -> Reso
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_meter_samples_counter_deltas_over_time() {
+        let mut meter = DisplayMeter::default();
+        let start = Instant::now();
+        assert_eq!(meter.sample(100, start), None);
+        assert_eq!(meter.sample(130, start + Duration::from_millis(499)), None);
+        assert_eq!(meter.sample(160, start + Duration::from_secs(1)), Some(60.0));
+        assert_eq!(meter.sample(190, start + Duration::from_millis(1500)), Some(60.0));
+    }
+
+    #[test]
+    fn display_meter_handles_reset_wrap_and_clock_boundaries() {
+        let mut meter = DisplayMeter::default();
+        let start = Instant::now();
+        assert_eq!(meter.sample(u32::MAX - 1, start), None);
+        assert_eq!(meter.sample(1, start + Duration::from_secs(1)), None);
+        assert_eq!(meter.sample(2, start), None);
+        assert_eq!(meter.sample(31, start + Duration::from_millis(1500)), Some(60.0));
+        meter.reset();
+        assert_eq!(meter.sample(100, start + Duration::from_secs(2)), None);
+        assert_eq!(meter.sample(100, start + Duration::from_millis(2500)), Some(0.0));
+    }
 
     #[test]
     fn without_the_dll_frame_generation_stays_off() {

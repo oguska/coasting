@@ -141,6 +141,7 @@ Do not enable LSFG-VK at the same time.
 ### Shortcuts
 - **`F3`**: Show / hide the built-in `coastingVI | xmem` HUD
 - **`Shift+F3`**: Toggle full / compact HUD bar
+- **`Ctrl+F3`**: Cycle HUD size (100%, 150%, 200%; limited by the window)
 - **`Esc`**: Pause menu
 - **`F2` / `F6` / `` ` ``**: Unlock mouse cursor
 - Customize bindings in `config/native-keys.default.txt`.

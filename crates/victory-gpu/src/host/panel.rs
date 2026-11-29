@@ -1,5 +1,6 @@
 //! Live translucent rounded-corner TrueType statistics HUD (`VICTORY_PANEL=1` or
-//! `VICTORY_PANEL=compact`; `F3` hides/shows, `Shift+F3` toggles compact mode).
+//! `VICTORY_PANEL=compact`; `F3` hides/shows, `Shift+F3` toggles compact mode,
+//! `Ctrl+F3` cycles the display size).
 //!
 //! Renders real anti-aliased monospace TrueType text (`DejaVu Sans Mono` via GDI
 //! into a 32-bit memory DIB) and alpha-blends it at the **top-right** corner of
@@ -21,7 +22,7 @@ use windows::core::{PCSTR, PCWSTR, s, w};
 use windows_sys::Win32::Foundation::FILETIME;
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes, GetSystemTimes};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_F3, VK_SHIFT};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_F3, VK_SHIFT};
 use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
 
 use super::{Host, HostList, transition};
@@ -39,6 +40,7 @@ const MODE_COMPACT: u8 = 2;
 const FULL_SIZE: (u32, u32) = (576, 212);
 const COMPACT_SIZE: (u32, u32) = (324, 52);
 const MARGIN_RIGHT: i32 = 12;
+static SCALE: AtomicU8 = AtomicU8::new(0);
 const MARGIN_TOP: i32 = 10;
 
 const BG_R: u8 = 14;
@@ -125,8 +127,12 @@ fn poll_hotkeys() {
     }
     // SAFETY: plain modifier query.
     let shift = unsafe { GetAsyncKeyState(i32::from(VK_SHIFT)) } < 0;
+    // SAFETY: plain modifier query.
+    let control = unsafe { GetAsyncKeyState(i32::from(VK_CONTROL)) } < 0;
     let cur = mode_cell().load(Ordering::Relaxed);
-    if shift {
+    if control {
+        SCALE.store((SCALE.load(Ordering::Relaxed) + 1) % 3, Ordering::Relaxed);
+    } else if shift {
         let next = if cur == MODE_COMPACT { MODE_FULL } else { MODE_COMPACT };
         mode_cell().store(next, Ordering::Relaxed);
         last_visible_cell().store(next, Ordering::Relaxed);
@@ -316,6 +322,8 @@ impl Counters {
 
 struct Snapshot {
     fps: f64,
+    framegen_active: bool,
+    display_fps: Option<f64>,
     ms: f64,
     low_1pct_fps: f64,
     worst_ms: f64,
@@ -504,11 +512,16 @@ impl GdiSurface {
         let mb = |b: u64| b as f64 / (1u64 << 20) as f64;
         self.fill_rect(0, 0, self.w as i32, self.h as i32, COL_BG);
 
-        let head = format!("{:5.1} FPS  {:4.1} ms", s.fps, s.ms);
+        let head = format!("Native {:4.1} FPS", s.fps);
         self.text(self.font_head, 9, 6, 136, &head, fps_col(s.fps));
+        let fg = if s.framegen_active {
+            s.display_fps.map_or_else(|| "FG ON -- FPS".to_owned(), |fps| format!("FG ON {fps:.1} FPS"))
+        } else {
+            "FG OFF".to_owned()
+        };
         let badge = format!(
-            "coastingVI | {}  {}x{}  FG:OFF",
-            s.mode_tag, s.output_size[0], s.output_size[1]
+            "{} | {}  {}x{}",
+            fg, s.mode_tag, s.output_size[0], s.output_size[1]
         );
         self.text(self.font_bold, 146, 7, (self.w as i32) - 154, &badge, COL_CYAN);
 
@@ -601,7 +614,7 @@ impl GdiSurface {
             },
             if s.um_on { COL_GREEN } else { COL_RED },
         );
-        self.text(self.font_reg, c1 + 3, r(13) + 1, col_w, "Shift+F3 compact  F3 hide", COL_DIM);
+        self.text(self.font_reg, c1 + 3, r(13) + 1, col_w, "Ctrl+F3 size  Shift+F3 mode", COL_DIM);
 
         // ── Column 2: GPU & VRAM ──
         let gpu_idle = (s.c[1] / 1e3).min(s.ms);
@@ -966,6 +979,8 @@ impl Panel {
 
         self.snapshot = Some(Snapshot {
             fps,
+            framegen_active: crate::framegen::active(),
+            display_fps: crate::framegen::display_fps(),
             ms,
             low_1pct_fps,
             worst_ms: self.worst.max(ms),
@@ -1043,8 +1058,11 @@ impl Panel {
             gpu.update(snapshot);
         }
 
-        let draw_w = gpu.w.min(width.saturating_sub(MARGIN_RIGHT as u32 * 2).max(1));
-        let draw_h = gpu.h.min(height.saturating_sub(MARGIN_TOP as u32 * 2).max(1));
+        let scale: f32 = match SCALE.load(Ordering::Relaxed) { 1 => 1.5, 2 => 2.0, _ => 1.0 };
+        let scale = scale.min(width.saturating_sub(MARGIN_RIGHT as u32 * 2).max(1) as f32 / gpu.w as f32)
+            .min(height.saturating_sub(MARGIN_TOP as u32 * 2).max(1) as f32 / gpu.h as f32);
+        let draw_w = (gpu.w as f32 * scale).max(1.0) as u32;
+        let draw_h = (gpu.h as f32 * scale).max(1.0) as u32;
         let x = (width as i32 - draw_w as i32 - MARGIN_RIGHT).max(0);
         let y = MARGIN_TOP.min(height.saturating_sub(draw_h) as i32);
 
