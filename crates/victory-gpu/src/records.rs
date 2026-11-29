@@ -433,7 +433,9 @@ impl Canon {
             }
             {
                 let mut map = self.shards[shard_of(key)].lock().unwrap_or_else(|e| e.into_inner());
-                if aged(slot) < rest || self.refs[slot as usize].compare_exchange(0, BUSY, AcqRel, Acquire).is_err() {
+                if map.get(&key) != Some(&slot) || aged(slot) < rest
+                    || self.refs[slot as usize].compare_exchange(0, BUSY, AcqRel, Acquire).is_err()
+                {
                     continue;
                 }
                 map.remove(&key);
@@ -441,7 +443,8 @@ impl Canon {
                 unsafe { (self.handle(slot) as *mut [u32; 4]).write_volatile([0; 4]) };
             }
             self.host.mirror(slot, self.handle(slot), false);
-            self.refs[slot as usize].store(0, Release);
+            // A concurrent hold that observed BUSY still has to undo its increment.
+            self.refs[slot as usize].fetch_sub(BUSY, Release);
             self.free.lock().unwrap_or_else(|e| e.into_inner()).push(slot);
             STATS[FREED].fetch_add(1, Relaxed);
         }
@@ -617,6 +620,15 @@ pub(crate) fn forgotten(i: u32, generation: u32) {
     let slot = c.shards[shard_of(key)].lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied();
     if let Some(slot) = slot {
         c.host.mirror(slot, c.handle(slot), false);
+    }
+}
+
+pub(crate) fn release_heap(cells: &mut [AtomicU32]) {
+    let mut held = cells.iter_mut().map(|cell| *cell.get_mut()).filter(|&slot| slot != 0).peekable();
+    if held.peek().is_some() && let Some(c) = canon() {
+        for slot in held {
+            c.release(slot);
+        }
     }
 }
 

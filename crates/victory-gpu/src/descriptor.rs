@@ -978,6 +978,8 @@ impl Drop for Heap {
         let mut heaps = SHADER_HEAPS.write().unwrap_or_else(|e| e.into_inner());
         heaps.retain(|&(_, _, h)| h != at);
         crate::port_descriptors::let_go(self.start);
+        drop(heaps);
+        crate::records::release_heap(&mut self.named);
     }
 }
 
