@@ -241,6 +241,8 @@ struct Pool<B> {
     blocks: Vec<Option<Block<B>>>,
     /// Pieces given back, and when each may be used again.
     resting: VecDeque<(u64, Piece)>,
+    /// Sum of free ranges in attached blocks; excludes live and resting pieces.
+    available: u64,
     /// The empty blocks it was last told to keep, and the most it keeps.
     spare: usize,
     most: usize,
@@ -251,7 +253,7 @@ struct Pool<B> {
 
 impl<B: Clone> Pool<B> {
     const fn new(most: usize) -> Pool<B> {
-        Pool { blocks: Vec::new(), resting: VecDeque::new(), spare: 0, most, retry_growth_at: 0 }
+        Pool { blocks: Vec::new(), resting: VecDeque::new(), available: 0, spare: 0, most, retry_growth_at: 0 }
     }
 
     /// A piece of `len` bytes and the memory it lies in, and whether that
@@ -293,14 +295,25 @@ impl<B: Clone> Pool<B> {
         }
         dropped.extend(self.rested(now));
         let mut found = None;
+        let mut empty = None;
         for (i, block) in self.blocks.iter_mut().enumerate() {
             if let Some(block) = block
                 && ripe.is(block) && (grow || block.made <= ripe.finished)
-                && let Some(start) = block.free.take(len, align)
             {
-                found = Some((i, start));
-                break;
+                // Filling an empty slab strands its remaining bytes while a
+                // later, partly occupied slab could already fit this piece.
+                if block.free.whole(BLOCK) {
+                    empty.get_or_insert(i);
+                    continue;
+                }
+                if let Some(start) = block.free.take(len, align) {
+                    found = Some((i, start));
+                    break;
+                }
             }
+        }
+        if found.is_none() && let Some(i) = empty {
+            found = self.blocks[i].as_mut()?.free.take(len, align).map(|start| (i, start));
         }
         if grow && found.is_none() && ripe.ahead > 0 {
             // The one that has been there the longest.
@@ -333,6 +346,7 @@ impl<B: Clone> Pool<B> {
             }
         }
         let block = self.blocks[i].as_mut()?;
+        self.available -= len;
         let again = start < block.used_to;
         block.used_to = block.used_to.max(start + len);
         Some((Piece { block: i, start, len }, block.memory.clone(), again))
@@ -361,6 +375,7 @@ impl<B: Clone> Pool<B> {
             }
         };
         self.blocks[i] = Some(Block { memory, free: Ranges::new(BLOCK), used_to: 0, made, since: crate::host::now_ms() });
+        self.available += BLOCK;
         i
     }
 
@@ -385,6 +400,7 @@ impl<B: Clone> Pool<B> {
             self.resting.pop_front();
             if let Some(block) = self.blocks[piece.block].as_mut() {
                 block.free.give(piece.start, piece.len);
+                self.available += piece.len;
                 any |= block.free.whole(BLOCK);
             }
         }
@@ -400,6 +416,7 @@ impl<B: Clone> Pool<B> {
                     if spare > most
                         && let Some(old) = block.take()
                     {
+                        self.available -= BLOCK;
                         dropped.push(old.memory);
                     }
                 }
@@ -426,13 +443,9 @@ fn lock<T>(m: &'static Mutex<T>) -> std::sync::MutexGuard<'static, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Bytes of the pieces textures hold now.
-static HELD: AtomicU64 = AtomicU64::new(0);
-
-/// Bytes of the texture blocks no texture holds: the card's memory in use
-/// by us that new textures take first.
+/// Committed bytes available in free ranges, not necessarily contiguous.
 pub(crate) fn texture_room() -> u64 {
-    (lock(&TEXTURES).blocks() as u64 * BLOCK).saturating_sub(HELD.load(Ordering::Relaxed))
+    lock(&TEXTURES).available
 }
 
 /// For the memory line: blocks of textures and of staging buffers, in MiB.
@@ -528,7 +541,6 @@ unsafe extern "system" fn release(this: *mut c_void) -> u32 {
         let left = (*this.cast::<Reclaim>()).references.fetch_sub(1, Ordering::AcqRel) - 1;
         if left == 0 {
             let gone = Box::from_raw(this.cast::<Reclaim>());
-            HELD.fetch_sub(gone.piece.len, Ordering::Relaxed);
             lock(&TEXTURES).give(gone.piece, now());
         }
         left
@@ -794,7 +806,6 @@ pub(crate) unsafe fn texture_with_growth(device: &ID3D12Device, desc: *const D3D
     let result = unsafe { device.CreatePlacedResource(&heap, piece.start, &d, state, None, &mut made) };
     match (result, made) {
         (Ok(()), Some(made)) => {
-            HELD.fetch_add(piece.len, Ordering::Relaxed);
             give_back_with(&made, piece);
             made_now(&made);
             #[cfg(feature = "diagnostics")]
@@ -845,6 +856,20 @@ mod tests {
     }
 
     #[test]
+    fn partial_block_takes_precedence_over_an_earlier_empty_slab() {
+        let mut pool = Pool::new(2);
+        let (a, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
+        let (b, _, _) = pool.take(BLOCK / 2, 1, 0, || None).unwrap();
+        pool.take(BLOCK / 2, 1, 0, || Some(2)).unwrap();
+        pool.give(a, 0);
+        pool.give(b, 0);
+        pool.reclaim(REST, 2, true);
+        let (_, memory, _) = pool.take(BLOCK / 2, 1, REST, || None).unwrap();
+        assert_eq!(memory, 2);
+        assert_eq!(pool.reclaim(REST, 0, true), vec![1]);
+    }
+
+    #[test]
     fn budget_tick_reclaims_idle_blocks_without_reusing_live_or_resting_pieces() {
         let mut pool = Pool::new(STAGING_KEPT);
         let (held, _, _) = pool.take(BLOCK / 2, 1, 0, || Some(1)).unwrap();
@@ -854,16 +879,19 @@ mod tests {
             pool.add(i, 0);
         }
         pool.reclaim(0, SPARE_KEPT, true);
-        assert_eq!(pool.blocks(), STAGING_KEPT + 1);
+        assert_eq!(pool.blocks(), SPARE_KEPT.min(STAGING_KEPT) + 1);
         pool.reclaim(REST - 1, SPARE, true);
         assert_eq!(pool.blocks(), SPARE + 1);
         assert_eq!(pool.resting.len(), 1);
+        assert_eq!(pool.available, SPARE as u64 * BLOCK);
         pool.reclaim(REST, 0, true);
         assert_eq!(pool.blocks(), 1);
         assert!(pool.resting.is_empty());
+        assert_eq!(pool.available, BLOCK / 2);
         pool.give(held, REST);
         pool.reclaim(2 * REST, 0, true);
         assert_eq!(pool.blocks(), 0);
+        assert_eq!(pool.available, 0);
     }
 
     #[test]
@@ -882,8 +910,8 @@ mod tests {
 
     #[test]
     fn empty_blocks_stay_while_the_card_has_room() {
-        assert_eq!(spares(Some([100, 92, 0, 0]), true), SPARE_KEPT);
-        assert_eq!(spares(Some([100, 93, 0, 0]), true), SPARE);
+        assert_eq!(spares(Some([100, 79, 0, 0]), true), spare_kept());
+        assert_eq!(spares(Some([100, 80, 0, 0]), true), SPARE);
         assert_eq!(spares(Some([100, 10, 0, 0]), false), SPARE);
         assert_eq!(spares(None, true), SPARE);
     }
