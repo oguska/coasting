@@ -413,10 +413,13 @@ fn in_place_alone() -> bool {
 
 /// Since the last line: indirect executions with arguments in place, those
 /// clamped alone for it, and the 1 MiB ranges they came from (diagnostics).
+#[cfg(feature = "diagnostics")]
 static IN_PLACE_INDIRECT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+#[cfg(feature = "diagnostics")]
 static IN_PLACE_RANGES: std::sync::Mutex<std::collections::BTreeMap<u64, [u64; 3]>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// An indirect execution of `kind` with its arguments at `arguments` in place.
+#[cfg(feature = "diagnostics")]
 fn in_place_indirect(arguments: u64, kind: u32) {
     IN_PLACE_INDIRECT[0].fetch_add(1, Ordering::Relaxed);
     IN_PLACE_INDIRECT[1].fetch_add(u64::from(in_place_order()), Ordering::Relaxed);
@@ -431,10 +434,9 @@ fn in_place_indirect(arguments: u64, kind: u32) {
 
 /// With the frame line: indirect executions with arguments in place per
 /// frame over `frames`, and the ranges most of them came from.
+#[cfg(feature = "diagnostics")]
 pub(crate) fn in_place_indirect_line(frames: f64) {
-    #[cfg(feature = "diagnostics")]
     crate::indirect::batch::line(frames);
-    #[cfg(feature = "diagnostics")]
     crate::waits::line(frames);
     let [all, alone] = [0, 1].map(|i| IN_PLACE_INDIRECT[i].swap(0, Ordering::Relaxed));
     if all == 0 {
@@ -5216,6 +5218,7 @@ impl State {
         // read in place ([`in_place_order`]): clamped alone, right before
         // their execution, after a wait for every earlier shader write.
         let in_place = args.in_place() || counter.as_ref().is_some_and(|(s, _)| s.in_place());
+        #[cfg(feature = "diagnostics")]
         if in_place {
             in_place_indirect(arguments, kind);
         }
