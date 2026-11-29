@@ -1,6 +1,6 @@
 # coastingVI | xmem
 
-A **Linux AMD** unified-memory fork of [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) (built on [VIctory](https://github.com/Marvisak/VIctory)), tuned for RDNA 4 (RX 9070 XT / Mesa RADV 26.3.1), **Proton**, VRAM headroom, streaming stability, and desktop UX.
+A **Linux AMD** unified-memory fork of [VIctory-xmem](https://github.com/lobomfz/VIctory-xmem) and [erry/coasting](https://codeberg.org/erry/coasting) (built on [VIctory](https://github.com/Marvisak/VIctory)), tuned for RDNA 4 (RX 9070 XT / Mesa RADV 26.3.1), **Proton**, VRAM headroom, streaming stability, and desktop UX.
 
 ### How it works on Linux
 - Everything runs natively on **Linux** using **Proton** (e.g. `proton-cachyos-slr` or `GE-Proton`) + an isolated, patched **Linux Mesa RADV** Vulkan driver (`patches/mesa.patch`).
