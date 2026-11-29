@@ -12,11 +12,9 @@
 //! title's world-space camera from its velocity pass when it matches the
 //! current upscale.
 //!
-//! HUD-less colour (`VICTORY_FRAMEGEN_HUDLESS`, on by default): copies the
-//! title's base scene plane (before two-plane UI compositing and the F3
-//! overlay) into a small ring of RGBA8 textures and passes it to FSR's
-//! `Configure.hudless` so subtitles, HUD, and F3 stats are extracted cleanly
-//! without interpolation ghosting.
+//! HUD-less colour (`VICTORY_FRAMEGEN_HUDLESS`, on by default): captures the
+//! scene before the title draws its UI, or the base plane when a separate UI
+//! plane is presented, for FidelityFX's HUD-less input.
 
 use std::ffi::{CStr, c_void};
 use std::path::Path;
@@ -38,6 +36,7 @@ use windows::Win32::Graphics::Dxgi::{DXGI_SWAP_CHAIN_DESC1, IDXGIFactory2, IDXGI
 use windows::core::Interface;
 
 use crate::host::HostList;
+use crate::object::This;
 use crate::resource::HostTexture;
 
 pub(crate) mod camera;
@@ -428,6 +427,118 @@ fn take_inputs() -> Option<Inputs> {
     SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
+struct Capture {
+    source: Arc<HostTexture>,
+    texture: ID3D12Resource,
+}
+
+// SAFETY: D3D12 resources are free-threaded.
+unsafe impl Send for Capture {}
+unsafe impl Sync for Capture {}
+
+#[derive(Default)]
+struct Captures {
+    display: Option<[u32; 2]>,
+    submitted: Vec<(Arc<Capture>, bool)>,
+    selected: Option<(Arc<Capture>, bool)>,
+}
+
+static CAPTURES: Mutex<Captures> = Mutex::new(Captures { display: None, submitted: Vec::new(), selected: None });
+
+/// Records a copy immediately before the first UI draw on this target.
+/// Only a submitted list can publish its capture to a later present.
+pub(crate) fn before_ui(list: &HostList, target: This) {
+    if !enabled() || !hudless_enabled() {
+        return;
+    }
+    let Some(source) = crate::resource::host_copy(target) else { return };
+    if !list.first_hudless_capture(&source.texture) {
+        return;
+    }
+    // SAFETY: the host copy holds a live resource.
+    let desc = unsafe { source.texture.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || !matches!(desc.Format.0, 27..=32)
+        || desc.DepthOrArraySize != 1
+        || desc.MipLevels != 1
+        || desc.SampleDesc.Count != 1
+        || desc.SampleDesc.Quality != 0
+        || CAPTURES.lock().unwrap_or_else(|e| e.into_inner()).display
+            != Some([desc.Width as u32, desc.Height])
+    {
+        return;
+    }
+    let Some(host) = crate::host::host() else { return };
+    let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+    let copy_desc = D3D12_RESOURCE_DESC {
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        Flags: D3D12_RESOURCE_FLAG_NONE,
+        ..desc
+    };
+    let mut texture = None;
+    // SAFETY: a committed texture compatible with the source, initially readable.
+    if unsafe {
+        host.device.CreateCommittedResource(
+            &heap, D3D12_HEAP_FLAG_NONE, &copy_desc,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, None, &mut texture,
+        )
+    }.is_err() {
+        return;
+    }
+    let Some(texture) = texture else { return };
+    list.settle(&source, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+    // The capture begins and ends in the same state, including on a list
+    // submitted more than once. It is never itself handed to the proxy.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(
+            &texture, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST,
+        )]);
+        list.list.CopyResource(&texture, &source.texture);
+        list.list.ResourceBarrier(&[crate::host::transition(
+            &texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        )]);
+    }
+    list.keep(&texture);
+    let capture = Arc::new(Capture { source, texture });
+    list.defer_host(move || {
+        let mut captures = CAPTURES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((selected, valid)) = &mut captures.selected {
+            if Arc::ptr_eq(selected, &capture) {
+                *valid = false;
+            }
+        }
+        // Later UI lists may touch the same target; only the first submitted
+        // capture precedes all of their UI. A repeated execution of that
+        // list overwrites its capture, so it cannot be used for this frame.
+        if let Some((old, valid)) = captures.submitted.iter_mut().find(|(old, _)| old.source.texture.as_raw() == capture.source.texture.as_raw()) {
+            if Arc::ptr_eq(old, &capture) {
+                *valid = false;
+            }
+        } else {
+            captures.submitted.push((capture.clone(), true));
+        }
+    });
+}
+
+/// Notes the presented texture and consumes this frame's matching submitted
+/// capture. A capture for a different back buffer must never be used.
+pub(crate) fn note_present(texture: &ID3D12Resource) -> Option<ID3D12Resource> {
+    // SAFETY: the presented resource is live.
+    let desc = unsafe { texture.GetDesc() };
+    let mut captures = CAPTURES.lock().unwrap_or_else(|e| e.into_inner());
+    captures.display = Some([desc.Width as u32, desc.Height]);
+    let matched = captures.submitted.iter().find(|(capture, valid)| *valid && capture.source.texture.as_raw() == texture.as_raw())
+        .map(|(capture, _)| capture.clone());
+    captures.submitted.clear();
+    captures.selected = matched.as_ref().map(|capture| (capture.clone(), true));
+    matched.map(|capture| capture.texture.clone())
+}
+
+/// Whether the selected capture survived until the present copy was sent.
+pub(crate) fn capture_valid() -> bool {
+    CAPTURES.lock().unwrap_or_else(|e| e.into_inner()).selected.as_ref().is_some_and(|(_, valid)| *valid)
+}
+
 struct Context {
     api: &'static Api,
     handle: *mut c_void,
@@ -536,8 +647,15 @@ impl Drop for Presentation {
     fn drop(&mut self) {
         self.display_meter.reset();
         ACTIVE.store(false, Ordering::Relaxed);
-        for (tex, _) in self.hudless_ring.drain(..) {
-            crate::host::retire_resource(tex);
+        if self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT)) == OK {
+            for (tex, _) in self.hudless_ring.drain(..) {
+                crate::host::retire_resource(tex);
+            }
+        } else {
+            // A failed wait cannot prove that the proxy has stopped reading.
+            for (tex, _) in self.hudless_ring.drain(..) {
+                std::mem::forget(tex);
+            }
         }
     }
 }
@@ -642,11 +760,26 @@ impl Presentation {
         // SAFETY: live source texture.
         let src_desc = unsafe { source.GetDesc() };
         // Must match RGBA8 family (27..=32) and display dimensions for exact CopyResource.
-        if !matches!(src_desc.Format.0, 27..=32)
-            || src_desc.Width as u32 != display[0]
+        if src_desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+            || !matches!(src_desc.Format.0, 27..=32)
+            || src_desc.Width != u64::from(display[0])
             || src_desc.Height != display[1]
+            || src_desc.DepthOrArraySize != 1
+            || src_desc.MipLevels != 1
+            || src_desc.SampleDesc.Count != 1
+            || src_desc.SampleDesc.Quality != 0
         {
             return None;
+        }
+        // The proxy can retain any previously configured slot after Present.
+        // A frame count is not a fence, even with a multi-slot ring.
+        if !self.hudless_ring.is_empty() {
+            let code = self.proxy.dispatch(&mut header(SWAPCHAIN_WAIT));
+            if code != OK {
+                tracing::warn!(code, "FidelityFX frame generation: HUD-less wait failed; disabling capture");
+                self.hudless_disabled = true;
+                return None;
+            }
         }
         if self.hudless_ring.is_empty() || self.hudless_size != display {
             for (old, _) in self.hudless_ring.drain(..) {
@@ -726,6 +859,7 @@ impl Presentation {
             copy.list.ResourceBarrier(&post);
         }
         *dst_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        copy.keep(source);
         copy.keep(dst);
         Some(dst.clone())
     }

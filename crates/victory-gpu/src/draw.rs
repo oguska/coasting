@@ -4927,6 +4927,20 @@ impl State {
         self.window = None;
         #[cfg(feature = "diagnostics")]
         self.trace("draw", vertices, first);
+        if vertices == 3 && instances == 1 && self.depth == 0 {
+            if let [target] = self.targets.as_slice()
+                && let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This)
+                && !p.compute && !p.mesh
+                && ["0602c2384acbb3b2", "a78d088fa55aa495"]
+                    .iter()
+                    .all(|hash| p.stages.iter().any(|stage| stage.shader.hash == *hash))
+            {
+                crate::framegen::before_ui(list, *target as This);
+                // The copy may change the target's state. Force preparation
+                // to restore it even when the normal state cache is warm.
+                self.settled = (u64::MAX, 0, 0);
+            }
+        }
         let ready = self.prepare(list, false);
         // A pipeline with the rectangle geometry stage draws the title's
         // vertices as they are; any other gets its rectangles expanded.

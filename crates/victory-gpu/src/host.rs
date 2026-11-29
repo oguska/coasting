@@ -2484,6 +2484,8 @@ struct Deferred {
     filled: std::collections::HashMap<(usize, usize), u64, std::hash::BuildHasherDefault<AddressHash>>,
     /// Textures whose contents the list brings up to date.
     textures: std::collections::HashSet<usize>,
+    /// UI captures already recorded for this list's host textures.
+    hudless_targets: std::collections::HashSet<usize>,
     texture_aliases: std::collections::HashMap<usize, usize>,
     /// Bottom-of-pipe writes, done once the list has run: address, what,
     /// bytes.
@@ -8058,6 +8060,11 @@ impl HostList {
         self.deferred().textures.insert(key)
     }
 
+    /// Whether this recording has yet captured the target before UI.
+    pub(crate) fn first_hudless_capture(&self, texture: &ID3D12Resource) -> bool {
+        self.deferred().hudless_targets.insert(texture.as_raw() as usize)
+    }
+
     pub(crate) fn alias_source_changed(&self, view: &ID3D12Resource, source: &ID3D12Resource) -> bool {
         let source = source.as_raw() as usize;
         self.deferred().texture_aliases.insert(view.as_raw() as usize, source) != Some(source)
@@ -10542,9 +10549,16 @@ impl Host {
                 ));
                 list.ResourceBarrier(&post);
             }
-            let generated = match &mut p.framegen {
+            let pre_ui = crate::framegen::note_present(texture);
+            let mut generated = match &mut p.framegen {
                 Some(fg) => {
-                    let hudless = fg.capture_hudless(&self.device, copy, texture, state, [width, height]);
+                    let hudless = if composed {
+                        fg.capture_hudless(&self.device, copy, texture, state, [width, height])
+                    } else {
+                        pre_ui.as_ref().and_then(|scene| fg.capture_hudless(
+                            &self.device, copy, scene, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, [width, height],
+                        ))
+                    };
                     fg.prepare(&p.swap_chain, &self.device, copy, [width, height], frame, hudless.as_ref())
                 }
                 None => false,
@@ -10561,6 +10575,14 @@ impl Host {
                     0
                 }
             };
+            // A title list can be submitted again between selecting its
+            // capture and sending this copy. Do not use a capture it changed.
+            if generated && !composed && pre_ui.is_some() && !crate::framegen::capture_valid() {
+                if let Some(fg) = &mut p.framegen {
+                    fg.disable(&p.swap_chain);
+                }
+                generated = false;
+            }
             #[cfg(feature = "diagnostics")]
             if let Some(taken) = watched {
                 crate::popwatch::sent(taken, flown, frame);
