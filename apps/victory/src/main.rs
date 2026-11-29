@@ -135,6 +135,9 @@ enum Command {
         /// Only the pipelines earlier runs drew with.
         #[arg(long)]
         used: bool,
+        /// Try one warm-bad.txt key in a supervised worker without removing it.
+        #[arg(long, value_name = "KEY", conflicts_with_all = ["jobs", "limit", "again", "used", "these"])]
+        probe: Option<String>,
         /// (What the processes it starts are given.)
         #[arg(long, hide = true)]
         these: Option<String>,
@@ -230,7 +233,7 @@ fn main() -> Result<()> {
         }
         Command::Shaders { paths, jobs, list } => translate::precompile(paths, jobs, list),
         #[cfg(windows)]
-        Command::Warm { jobs, limit, again, used, these } => warm::run(jobs, limit, again, used, these),
+        Command::Warm { jobs, limit, again, used, probe, these } => warm::run(jobs, limit, again, used, probe, these),
         Command::Run {
             exe,
             unimplemented,

@@ -2,11 +2,11 @@
 //! processes of their own: a compiler that crashes or hangs costs one pipeline.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Mutex, OnceLock};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
@@ -26,10 +26,38 @@ fn folder() -> Result<PathBuf> {
     Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
 }
 
-pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
+fn bad_list(path: &Path) -> Result<String> {
+    match std::fs::read_to_string(path) {
+        Ok(list) => Ok(list),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e).with_context(|| format!("reading {}", path.display())),
+    }
+}
+
+fn bad_keys(list: &str) -> HashSet<&str> {
+    list.lines().filter_map(|line| line.split_whitespace().next()).filter(|key| !key.starts_with('#')).collect()
+}
+
+pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, probe: Option<String>, these: Option<String>) -> Result<()> {
     let dir = folder()?;
     if let Some(these) = these {
         return make(&dir, &these);
+    }
+    let bad_file = dir.join("warm-bad.txt");
+    let listed_bad = bad_list(&bad_file)?;
+    let bad = bad_keys(&listed_bad);
+    if let Some(key) = probe {
+        anyhow::ensure!(bad.contains(key.as_str()), "{key} is not listed in warm-bad.txt");
+        let n = known::keys(&dir).iter().position(|k| k == &key).context("listed key is not in the current catalogue")?;
+        let mut valid = false;
+        let failure = child(start_worker(&[n], true)?, &[n], |_, ms, there| {
+            println!("probe {key}: {ms:.2} ms, host pipeline: {there}");
+            valid = there;
+        }).with_context(|| format!("probing {key}"))?;
+        if let Some((_, why)) = failure { anyhow::bail!("probe {key}: {why}"); }
+        anyhow::ensure!(valid, "probe {key}: no host pipeline");
+        println!("Probe completed; skip list unchanged. Compilation does not validate rendering or measure frame cost.");
+        return Ok(());
     }
     let began = Instant::now();
     victory_hle::known_pipelines::use_translations(dir.with_file_name("shaders"));
@@ -40,7 +68,6 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     let fingerprint = known::fingerprint();
     let native = known::prepared().then(|| known::artifacts(&dir));
     let done_file = dir.join("warm-done.txt");
-    let bad_file = dir.join("warm-bad.txt");
     let (keys, revised) = known::warm_catalog(&dir);
     if known::prepared() && limit.is_none() && !keys.is_empty() { known::repair_shaders(&dir)?; }
     let revision = format!("{fingerprint}/{}", known::SHADOW_REVISION);
@@ -54,8 +81,6 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
             done.insert((of, key));
         }
     }
-    let bad = std::fs::read_to_string(&bad_file).unwrap_or_default();
-    let bad: HashSet<&str> = bad.lines().filter_map(|l| l.split(' ').next()).collect();
     let early = std::fs::read_to_string(dir.join("early-pipelines.txt")).unwrap_or_default();
     let early: HashSet<&str> = early.lines().collect();
     // Those earlier runs drew with first, the others in no order (by key).
@@ -88,7 +113,7 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     run_batches(
         &all,
         jobs,
-        start_worker,
+        |rest| start_worker(rest, false),
         |n, ms, there| {
             if ms >= SLOW_MS {
                 let _ = writeln!(lock(&slow_out), "\n{} {ms:.0}", keys[n]);
@@ -110,8 +135,9 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
         },
         |n, why| {
             println!("pipeline {n} {}: {why}", keys[n]);
-            let _ = writeln!(lock(&bad_out), "{} {why}", keys[n]);
+            writeln!(lock(&bad_out), "{} {why}", keys[n]).context("saving failed pipeline to warm-bad.txt")?;
             lock(&state).2 += 1;
+            Ok(())
         },
     )?;
     let (mut times, refused, crashed) = state.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -129,11 +155,13 @@ pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, t
     );
     if native.is_some() {
         let durable = if all.is_empty() { native.unwrap() } else { known::artifacts(&dir) };
-        let bad_now = std::fs::read_to_string(&bad_file).unwrap_or_default();
-        let bad_now: HashSet<&str> = bad_now.lines().filter_map(|l| l.split(' ').next()).collect();
-        let missing = keys.iter().filter(|k| !durable.contains(k.as_str()) && !bad_now.contains(k.as_str())).count();
+        let listed_bad = bad_list(&bad_file)?;
+        let bad_now = bad_keys(&listed_bad);
+        let on_disk = keys.iter().filter(|k| durable.contains(k.as_str())).count();
+        let skipped = keys.iter().filter(|k| !durable.contains(k.as_str()) && bad_now.contains(k.as_str())).count();
+        let missing = keys.len() - on_disk - skipped;
         anyhow::ensure!(missing <= refused || limit.is_some(), "{missing} native pipelines still missing; rerun play to resume");
-        println!("{} of {} native pipelines on disk ({} skipped as bad/hung)", keys.len() - missing - bad_now.len(), keys.len(), bad_now.len());
+        println!("{on_disk} of {} native pipelines on disk ({skipped} skipped as bad/hung)", keys.len());
     }
     Ok(())
 }
@@ -206,7 +234,7 @@ fn run_batches(
     jobs: usize,
     start: impl Fn(&[usize]) -> Result<Child> + Sync,
     each: impl Fn(usize, f64, bool) + Sync,
-    bad: impl Fn(usize, String) + Sync,
+    bad: impl Fn(usize, String) -> Result<()> + Sync,
 ) -> Result<()> {
     let chunks: Vec<&[usize]> = all.chunks(if known::prepared() { 256 } else { AT_ONCE }).collect();
     let next = AtomicUsize::new(0);
@@ -223,17 +251,16 @@ fn run_batches(
                         }
                         let outcome = start(rest)
                             .context("could not start warm worker")
-                            .and_then(|process| child(process, &each));
+                            .and_then(|process| child(process, rest, &each))
+                            .and_then(|failed| match failed {
+                                Some((made, why)) => {
+                                    bad(rest[made], why)?;
+                                    Ok(&rest[made + 1..])
+                                }
+                                None => Ok(&rest[rest.len()..]),
+                            });
                         match outcome {
-                            Ok(Some((made, why))) => {
-                                let remaining = &rest[made.min(rest.len())..];
-                                let Some((&n, after)) = remaining.split_first() else {
-                                    break;
-                                };
-                                bad(n, why);
-                                rest = after;
-                            }
-                            Ok(None) => break,
+                            Ok(after) => rest = after,
                             Err(error) => {
                                 let _ = failure.set(error);
                                 return;
@@ -251,16 +278,22 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn start_worker(these: &[usize]) -> Result<Child> {
+fn start_worker(these: &[usize], probe: bool) -> Result<Child> {
     use std::os::windows::process::CommandExt;
     const IDLE_PRIORITY_CLASS: u32 = 0x40;
     let exe = std::env::current_exe().context("could not locate the warm worker executable")?;
     let list: Vec<String> = these.iter().map(usize::to_string).collect();
-    Command::new(&exe)
+    let mut cmd = Command::new(&exe);
+    if probe {
+        // Do not mistake restoring a Victory native PSO for a compile probe.
+        cmd.env("VICTORY_PREPARE_PIPELINES", "0").stderr(Stdio::inherit());
+    } else {
+        cmd.stderr(Stdio::null());
+    }
+    cmd
         .args(["warm", "--these", &list.join(",")])
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .creation_flags(IDLE_PRIORITY_CLASS)
         .spawn()
         .with_context(|| format!("could not spawn {}", exe.display()))
@@ -270,7 +303,7 @@ fn start_worker(these: &[usize]) -> Result<Child> {
 /// then says nothing about the worker being alive. Conversely, closing stdout
 /// need not mean the process exited. Poll the pipe and the process separately;
 /// the no-progress deadline covers *both* and does not wait for a debugger.
-fn checkpoint_worker(mut worker: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+fn checkpoint_worker(worker: &mut Child, expected: &[usize], mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
     use std::ffi::c_void;
     use std::io::Read;
     use std::os::windows::io::AsRawHandle;
@@ -282,6 +315,11 @@ fn checkpoint_worker(mut worker: Child, mut each: impl FnMut(usize, f64, bool)) 
     let mut bytes = [0;8192];
     let mut line = Vec::new();
     let mut made = 0;
+    let mut active = false;
+    let failed = |made: usize, active: bool, why: String| {
+        anyhow::ensure!(active, "warm worker {why} with no active pipeline ({made}/{} reported)", expected.len());
+        Ok(Some((made, why)))
+    };
     let mut last = Instant::now();
     let mut status = None;
     loop {
@@ -299,12 +337,22 @@ fn checkpoint_worker(mut worker: Child, mut each: impl FnMut(usize, f64, bool)) 
                 if let Ok(record) = std::str::from_utf8(&line) {
                     let mut words = record.split_ascii_whitespace();
                     match words.next() {
-                        Some("at") => { last = Instant::now(); }
-                        Some("made") => if let (Some(index),Some(ms),Some(valid)) = (words.next().and_then(|v|v.parse().ok()), words.next().and_then(|v|v.parse().ok()), words.next()) {
-                            each(index, ms, valid == "1");
-                            made += 1;
+                        Some(kind @ ("at" | "made")) => {
+                            let n = words.next().and_then(|w| w.parse::<usize>().ok()).context("invalid warm pipeline index")?;
+                            anyhow::ensure!(expected.get(made) == Some(&n), "unexpected warm checkpoint {kind} {n}");
+                            if kind == "at" {
+                                anyhow::ensure!(!active && words.next().is_none(), "invalid start for pipeline {n}");
+                                active = true;
+                            } else {
+                                let ms = words.next().and_then(|w| w.parse::<f64>().ok()).context("invalid warm duration")?;
+                                let there = words.next();
+                                anyhow::ensure!(active && ms.is_finite() && ms >= 0.0 && matches!(there, Some("0" | "1")) && words.next().is_none(), "invalid completion for pipeline {n}");
+                                each(n, ms, there == Some("1"));
+                                active = false;
+                                made += 1;
+                            }
                             last = Instant::now();
-                        },
+                        }
                         _ => (),
                     }
                 }
@@ -313,7 +361,9 @@ fn checkpoint_worker(mut worker: Child, mut each: impl FnMut(usize, f64, bool)) 
         } else if let Some(exit) = status {
             // Checked for buffered reports again *after* observing exit.
             let exit: std::process::ExitStatus = exit;
-            return Ok((!exit.success()).then(|| (made,exit.to_string())));
+            if !exit.success() { return failed(made, active, exit.to_string()); }
+            anyhow::ensure!(made == expected.len(), "warm worker exited successfully after {made}/{} reports", expected.len());
+            return Ok(None);
         } else if let Some(exit) = worker.try_wait()? {
             status = Some(exit);
             continue;
@@ -323,59 +373,18 @@ fn checkpoint_worker(mut worker: Child, mut each: impl FnMut(usize, f64, bool)) 
         if last.elapsed() >= LONGEST {
             // No blocking wait after TerminateProcess: a debugger can hold a
             // faulting thread suspended even during its last instructions.
-            if worker.try_wait()?.is_none() { worker.kill().context("stopping unresponsive warm worker")?; }
-            return Ok(Some((made,format!("unresponsive for {} s",LONGEST.as_secs()))));
+            return failed(made, active, format!("unresponsive for {} s", LONGEST.as_secs()));
         }
     }
 }
 
-/// On abnormal exit, return the number of reports before the failure and the exit reason.
-fn child(mut process: Child, mut each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
-    if known::prepared() { return checkpoint_worker(process, each); }
-    let Some(out) = process.stdout.take() else {
-        let _ = process.kill();
-        process.wait().context("warm worker stdout unavailable, failed to reap worker")?;
-        anyhow::bail!("warm worker stdout unavailable");
-    };
-    let process = Mutex::new(process);
-    let (heard, over) = (Mutex::new(Instant::now()), AtomicBool::new(false));
-    let hung = AtomicBool::new(false);
-    let mut made = 0;
-    std::thread::scope(|s| {
-        s.spawn(|| {
-            while !over.load(Ordering::Relaxed) {
-                std::thread::sleep(Duration::from_millis(500));
-                if lock(&heard).elapsed() > LONGEST {
-                    hung.store(true, Ordering::Relaxed);
-                    let _ = lock(&process).kill();
-                    return;
-                }
-            }
-        });
-        for line in BufReader::new(out).lines().map_while(Result::ok) {
-            *lock(&heard) = Instant::now();
-            let mut words = line.split(' ');
-            if words.next() == Some("made")
-                && let (Some(n), Some(ms), Some(there)) = (words.next(), words.next(), words.next())
-                && let (Ok(n), Ok(ms)) = (n.parse(), ms.parse())
-            {
-                made += 1;
-                each(n, ms, there == "1");
-            }
-        }
-        over.store(true, Ordering::Relaxed);
-    });
-    let status = lock(&process).wait();
-    let well = status.as_ref().is_ok_and(|s| s.success());
-    if well {
-        return Ok(None);
+/// A worker can identify a failed pipeline only between its `at` and `made`.
+fn child(mut worker: Child, expected: &[usize], each: impl FnMut(usize, f64, bool)) -> Result<Option<(usize, String)>> {
+    let result = checkpoint_worker(&mut worker, expected, each);
+    if !matches!(result, Ok(None)) && worker.try_wait()?.is_none() {
+        worker.kill().context("stopping warm worker")?;
     }
-    let why = if hung.load(Ordering::Relaxed) {
-        format!("hung for {} s", LONGEST.as_secs())
-    } else {
-        status.map_or_else(|e| e.to_string(), |s| format!("{s}"))
-    };
-    Ok(Some((made, why)))
+    result
 }
 
 /// What such a process does.
@@ -430,7 +439,7 @@ mod tests {
                 Ok(Command::new(&missing).spawn()?)
             },
             |n, _, _| lock(&done).push(n),
-            |n, _| lock(&bad).push(n),
+            |n, _| { lock(&bad).push(n); Ok(()) },
         );
         assert_eq!(starts.load(Ordering::Relaxed), 1);
         assert!(lock(&done).is_empty());
@@ -461,12 +470,12 @@ mod tests {
             &[7, 8, 9],
             1,
             |rest| match rest {
-                [7, 8, 9] => fake_child("echo made 7 3.5 1&exit /b 7", Stdio::piped()),
-                [9] => fake_child("echo made 9 2.0 0", Stdio::piped()),
+                [7, 8, 9] => fake_child("echo at 7&echo made 7 3.5 1&echo at 8&exit /b 7", Stdio::piped()),
+                [9] => fake_child("echo at 9&echo made 9 2.0 0", Stdio::piped()),
                 _ => panic!("unexpected batch {rest:?}"),
             },
             |n, ms, there| lock(&done).push((n, ms, there)),
-            |n, why| lock(&bad).push((n, why)),
+            |n, why| { lock(&bad).push((n, why)); Ok(()) },
         )
         .unwrap();
         assert_eq!(*lock(&done), [(7, 3.5, true), (9, 2.0, false)]);
@@ -474,6 +483,18 @@ mod tests {
         assert_eq!(bad.len(), 1);
         assert_eq!(bad[0].0, 8);
         assert!(!bad[0].1.is_empty());
+    }
+
+    #[test]
+    fn failures_without_an_active_checkpoint_never_quarantine() {
+        for script in ["exit /b 7", "exit /b 0", "echo at 7&echo made 7 1 1&exit /b 7", "echo at 8&exit /b 7"] {
+            run_batches(&[7, 8], 1, |_| fake_child(script, Stdio::piped()), |_, _, _| (), |_, _| panic!("unexpected quarantine")).unwrap_err();
+        }
+    }
+
+    #[test]
+    fn bad_list_matches_runtime_whitespace_and_comments() {
+        assert_eq!(bad_keys("\n  # note\n  a\twhy\nb reason\n a again\n"), HashSet::from(["a", "b"]));
     }
 
     #[test]
@@ -490,7 +511,7 @@ mod tests {
                     assert_eq!(lock(&received).recv_timeout(Duration::from_secs(5)).unwrap(), AT_ONCE);
                     anyhow::bail!("worker unavailable")
                 }
-                fake_child(&format!("echo made {AT_ONCE} 1 1"), Stdio::piped())
+                fake_child(&format!("echo at {AT_ONCE}&echo made {AT_ONCE} 1 1"), Stdio::piped())
             },
             |n, _, _| confirmed.send(n).unwrap(),
             |_, _| panic!("unexpected bad pipeline"),
