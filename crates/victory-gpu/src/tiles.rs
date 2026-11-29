@@ -18,10 +18,9 @@
 //! memory. The rules:
 //! - A level is given tiles of a heap of ours (`UpdateTileMappings`, on the
 //!   queue) only in a submission-time step of a list that also writes all
-//!   of that level: the upload of the texture (`texture.rs` `upload`, which
-//!   copies every level from the staging buffer every time), or, before
-//!   the card itself writes the texture (a copy, a resolve), an upload of
-//!   every level with every level given (`texture.rs` `make_whole`). The
+//!   of that level: a texture upload covers all its staged levels, or a
+//!   list that writes the texture on the card first initializes newly
+//!   backed levels (`texture.rs` `card_writes`). The
 //!   step runs when the list is submitted, before the list is executed, so
 //!   the mapping is ahead of the copy on the queue. Tiles hold what their
 //!   last owner left; no level is shown before it is written whole.
@@ -48,6 +47,14 @@
 //! is not all its own when the host copy is made (`resource.rs` `hosted`);
 //! every other texture is made as before. Off unless
 //! `VICTORY_LEVELS_ON_DEMAND=1`.
+//! For a loading comparison, `VICTORY_LEVELS_BATCH_MB` limits new title
+//! tile mappings across *all unfinished host submissions* (unset/0:
+//! unlimited; minimum 64 MiB so even the largest supported level fits).
+//! Coarse levels come first; the existing missing-level retry handles the
+//! rest. Existing tiles still receive copies, and GPU writes cannot wait.
+//! `VICTORY_LEVELS_TRACE=1` logs staged upload bytes, sparse mapping calls
+//! and host submission depth while loading. These are not RADV allocator
+//! measurements; the backend can combine several mappings in one bind.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -63,12 +70,65 @@ const TILE: u64 = 64 << 10;
 /// 4096x4096 one of one byte a texel: 256 tiles.
 const HEAP_TILES: u32 = 1024;
 
+fn batch_tiles() -> Option<u32> {
+    static LIMIT: std::sync::LazyLock<Option<u32>> = std::sync::LazyLock::new(|| {
+        std::env::var("VICTORY_LEVELS_BATCH_MB").ok()?.parse::<u32>().ok()
+            .filter(|&mb| mb != 0).map(|mb| mb.saturating_mul((1 << 20) / TILE as u32).max(HEAP_TILES))
+    });
+    *LIMIT
+}
+
+#[derive(Default)]
+struct MappingBatch {
+    pending: std::collections::VecDeque<(u64, u32)>,
+    spent: u32,
+}
+
+/// Logical levels deferred specifically by the opt-in mapping budget.
+/// Counts decisions (a retry can be deferred again), not unique levels.
+static BATCH_DEFERRED: AtomicU64 = AtomicU64::new(0);
+
+impl MappingBatch {
+    /// `missing` contains only unbacked title levels. The packed tail has
+    /// one physical cost even if several of its logical levels are wanted.
+    fn admit(&mut self, (started, finished): (u64, u64), limit: u32, standard: &[u32], packed: u32, missing: u32) -> u32 {
+        while let Some(&(submission, cost)) = self.pending.front() {
+            if submission > finished {
+                break;
+            }
+            self.spent -= cost;
+            self.pending.pop_front();
+        }
+        let before = self.spent;
+        let mut allowed = 0;
+        let mut take = |mask: u32, tiles: u32| {
+            if mask != 0 && tiles <= limit - self.spent {
+                self.spent += tiles;
+                allowed |= mask;
+            }
+        };
+        take(missing & (u32::MAX << standard.len()), packed);
+        for (i, &tiles) in standard.iter().enumerate().rev() {
+            take(missing & (1 << i), tiles);
+        }
+        let cost = self.spent - before;
+        if cost != 0 {
+            if let Some((submission, total)) = self.pending.back_mut() && *submission == started {
+                *total += cost;
+            } else {
+                self.pending.push_back((started, cost));
+            }
+        }
+        allowed
+    }
+}
+
 /// Since the start, or now: such textures alive; the bytes all their
 /// levels would take; the bytes of the tiles given to them; the bytes of
 /// the pool's heaps; such textures made in all; levels given; calls of
 /// `UpdateTileMappings`; their microseconds; heaps given back to the card;
-/// uploads that left a held level without tiles (the card had no room, or
-/// no heap could be had); uploads recorded again for such a level.
+/// uploads that left a held level without tiles (memory or batch limit);
+/// uploads recorded again for such a level.
 pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 
 /// Whether textures are made this way: the switch
@@ -281,6 +341,12 @@ pub(crate) struct Tiled {
 }
 
 impl Tiled {
+    /// Even a view of the last packed mip needs an upload footprint for
+    /// every mip sharing its tiles: a newly mapped tile is not zeroed.
+    pub(crate) fn staging_from(&self, first: u32) -> u32 {
+        first.min(self.standard.len() as u32)
+    }
+
     /// For `texture`, just made reserved with `levels` levels and one
     /// layer: how the card cuts it into tiles. `None` if the card will not
     /// say, or cuts it in a way this does not handle; the caller then makes
@@ -359,9 +425,9 @@ impl Tiled {
     /// with tiles given here regardless, the line would not bound these
     /// textures.)
     /// Returns whether the first level a view may show changed, and
-    /// whether a level named is still without tiles (no room, or no heap
-    /// could be had): the caller has the upload recorded again later, or
-    /// the level would stay empty until the title writes the texture.
+    /// whether a level is still without tiles (memory or batch limit):
+    /// the caller records another upload later, or that level would stay
+    /// empty until the title writes the texture.
     pub(crate) fn uploaded(&self, texture: &ID3D12Resource, held: u32, room: bool) -> (bool, bool) {
         match host() {
             Some(host) => self.uploaded_on(host.queue(), &host.device, texture, held, room),
@@ -385,7 +451,27 @@ impl Tiled {
         let named = held | card;
         // The levels the card itself writes are few and are not kept
         // waiting: a write of the card's into no memory is lost.
-        let changed = self.give_locked(&mut given, queue, device, texture, named, if room { named } else { card });
+        let mut may = if room { named } else { card };
+        if room && let Some(limit) = batch_tiles() {
+            // Card writes cannot be deferred. If one needs a packed level
+            // it necessarily backs the whole tail, at no cost to this budget.
+            let packed = self.every_level() & (u32::MAX << self.standard.len());
+            let required = card | if card & packed != 0 { packed } else { 0 };
+            let missing = self.without_locked(&given, held & !required);
+            if missing != 0 {
+                static BATCH: Mutex<MappingBatch> = Mutex::new(MappingBatch {
+                    pending: std::collections::VecDeque::new(),
+                    spent: 0,
+                });
+                may = required | BATCH.lock().unwrap_or_else(|e| e.into_inner())
+                    .admit(crate::host::submissions(), limit, &self.standard, self.packed, missing);
+                let deferred = (missing & !may).count_ones();
+                if deferred != 0 {
+                    BATCH_DEFERRED.fetch_add(u64::from(deferred), Ordering::Relaxed);
+                }
+            }
+        }
+        let changed = self.give_locked(&mut given, queue, device, texture, named, may);
         let missing = self.without_locked(&given, named) != 0;
         (changed, missing)
     }
@@ -700,11 +786,13 @@ pub(crate) fn status() {
     let calls = s[6] - BEFORE[0].swap(s[6], Ordering::Relaxed);
     let micros = s[7] - BEFORE[1].swap(s[7], Ordering::Relaxed);
     tracing::info!(
+        batch_limit_tiles = ?batch_tiles(),
+        batch_deferred_levels = BATCH_DEFERRED.load(Ordering::Relaxed),
         "textures with levels on demand: {} alive ({} made so far), {} MB of the card given to {} levels in all, \
          {} MB of the card not allocated for levels the title does not hold ({} MB if every level had memory); \
          the pool's heaps {} MB ({} given back to the card so far); since the line before: {} calls of \
          UpdateTileMappings in {} microseconds; in all {} calls, {} microseconds; {} uploads left a held \
-         level without memory (no room on the card, or no heap), {} uploads were recorded again for one",
+         level without memory (memory or batch limit), {} uploads were recorded again for one",
         s[0],
         s[4],
         s[2] >> 20,
@@ -1476,6 +1564,25 @@ void look() {
             s[3] >> 20,
             s[8]
         );
+    }
+
+    #[test]
+    fn mapping_batch_bounds_unfinished_submissions() {
+        let mut batch = MappingBatch::default();
+        // Two standard mips and a packed tail of three mips in two tiles.
+        assert_eq!(batch.admit((7, 6), 8, &[8, 4], 2, 0b11111), 0b11110);
+        assert_eq!(batch.spent, 6);
+        assert_eq!(batch.admit((7, 6), 8, &[8], 0, 1), 0);
+        // A different texture can use the remaining two tiles, not eight.
+        assert_eq!(batch.admit((8, 6), 8, &[1, 1, 1], 0, 0b111), 0b110);
+        assert_eq!(batch.spent, 8);
+        // Starting another submission doesn't make room. Nor is finishing
+        // just the first one enough for a level needing the whole budget.
+        assert_eq!(batch.admit((9, 6), 8, &[8], 0, 1), 0);
+        assert_eq!(batch.admit((9, 7), 8, &[8], 0, 1), 0);
+        assert_eq!(batch.spent, 2);
+        assert_eq!(batch.admit((9, 8), 8, &[8], 0, 1), 1);
+        assert_eq!(batch.spent, 8);
     }
 
     #[test]

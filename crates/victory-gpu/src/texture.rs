@@ -124,6 +124,19 @@ struct Last {
     later: u8,
 }
 
+impl Last {
+    /// The digest describes staging contents, not just the last bytes
+    /// examined. An all-zero sparse read leaves the old contents intact.
+    fn changed_source(&mut self, bytes: &[u8], partial: bool) -> bool {
+        let hash = digest(bytes);
+        if self.hash == Some(hash) || (partial && all_zero(bytes)) {
+            return false;
+        }
+        self.hash = Some(hash);
+        true
+    }
+}
+
 enum Levels {
     Done(usize),
     Later,
@@ -884,7 +897,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         staging.dirty.store(true, Relaxed);
     }
     // Levels on demand: the last upload left a held level without tiles
-    // (the card had no room, or no heap could be had), and nothing else
+    // (a memory or mapping-batch limit was reached), and nothing else
     // would record an upload again until the title writes the texture: the
     // level stayed empty, the texture blurred or black. Asked again about
     // once a second, and only when the card has room; the staging buffer
@@ -953,6 +966,17 @@ impl PreludeUpload {
     /// The title memory the texture is read from: address and bytes.
     pub(crate) fn memory(&self) -> (usize, usize) {
         self.staging.memory()
+    }
+
+    /// Payload of the staged subresource copies, excluding row padding and
+    /// optional store prefill. Only used when tracing loading submissions.
+    pub(crate) fn payload_bytes(&self, levels: u32) -> u64 {
+        let s = &self.staging;
+        let elements: u64 = (0..s.footprints.len()).filter(|&i| i >= 32 || levels & (1 << i) != 0).map(|i| {
+            let m = &s.layout.mips[s.part(i).0 as usize];
+            u64::from(m.width) * u64::from(m.height) * u64::from(m.depth)
+        }).sum();
+        elements * u64::from(s.layout.desc.element_bytes)
     }
 
     /// Called on the submitting thread after `self.staging.refresh()` has
@@ -1283,23 +1307,35 @@ impl Staging {
     /// levels from the smallest up, level 0 last:
     /// `victory_formats::texture::Layout`.) A texture this cannot tell
     /// the levels of holds them all.
-    fn held_levels(&self, [first, limit]: [u64; 2]) -> u32 {
-        let mips = &self.layout.mips;
-        if self.layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
-            return u32::MAX;
+    fn held_levels(&self, judged: [u64; 2]) -> u32 {
+        Self::held_in(&self.layout, self.first, judged, |from, len| {
+            gpu_mapped(self.memory.wrapping_add(from as usize), len as usize)
+        })
+    }
+
+    fn held_in(
+        layout: &victory_formats::texture::Layout,
+        staged_first: u32,
+        [first, limit]: [u64; 2],
+        mapped: impl Fn(u64, u64) -> bool,
+    ) -> u32 {
+        // Views can change between recording and detiling. Never give a
+        // standard level tiles for an upload whose footprints start later.
+        let first = first.max(u64::from(staged_first));
+        let mips = &layout.mips;
+        if layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
+            return u32::MAX.checked_shl(staged_first).unwrap_or(0);
         }
-        let tail = (self.layout.first_tail_mip as usize).min(mips.len());
-        let there = |from: u64, to: u64| {
-            to > from && to <= limit && gpu_mapped(self.memory.wrapping_add(from as usize), (to - from) as usize)
-        };
+        let tail = (layout.first_tail_mip as usize).min(mips.len());
+        let there = |from: u64, to: u64| to > from && to <= limit && mapped(from, to - from);
         let mut held = 0u32;
         for (level, m) in mips.iter().enumerate().take(tail) {
-            let end = if level == 0 { self.layout.slice_size } else { mips[level - 1].offset };
+            let end = if level == 0 { layout.slice_size } else { mips[level - 1].offset };
             if level as u64 >= first && there(m.offset, end) {
                 held |= 1 << level;
             }
         }
-        if tail < mips.len() && there(0, self.layout.alignment.min(self.layout.slice_size)) {
+        if tail < mips.len() && there(0, layout.alignment.min(layout.slice_size)) {
             for level in tail..mips.len() {
                 if level as u64 >= first {
                     held |= 1 << level;
@@ -1570,12 +1606,7 @@ impl Staging {
             crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
             let changed = with_read(size, |read| {
                 crate::host::copy_mapped(read.as_mut_ptr(), self.memory, size, false);
-                let hash = digest(read);
-                if last.hash == Some(hash) {
-                    return false;
-                }
-                last.hash = Some(hash);
-                if read.iter().all(|&b| b == 0) {
+                if !last.changed_source(read, true) {
                     return false;
                 }
                 self.detile(read);
@@ -1596,13 +1627,12 @@ impl Staging {
         }
         if vram || through_copy() || (card::on() && crate::um::touches_card(start, size)) {
             return with_title(self.memory, size, |tiled| {
-                let hash = digest(tiled);
+                let changed = last.changed_source(tiled, false);
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-                if last.hash == Some(hash) {
+                if !changed {
                     return size;
                 }
-                last.hash = Some(hash);
                 if blind { last.checked_vram = None; }
                 found_blind(last);
                 self.detile(tiled);
@@ -1616,13 +1646,12 @@ impl Staging {
         // stays committed while `_mapped` is held.
         let tiled = unsafe { std::slice::from_raw_parts(self.memory, size) };
         if crate::um::measure_reads() { crate::um::count_read(std::panic::Location::caller(), start, size); }
-        let hash = digest(tiled);
+        let changed = last.changed_source(tiled, false);
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexHashed, size as u64);
-        if last.hash == Some(hash) {
+        if !changed {
             return size;
         }
-        last.hash = Some(hash);
         found_blind(last);
         self.detile(tiled);
         self.keep_whole(tiled);
@@ -1644,9 +1673,7 @@ impl Staging {
             if !crate::host::read_into(self.memory, read) {
                 return false;
             }
-            let hash = digest(read);
-            if last.hash != Some(hash) {
-                last.hash = Some(hash);
+            if last.changed_source(read, false) {
                 self.detile(read);
                 self.keep_whole(read);
             }
@@ -2182,9 +2209,8 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 /// The staging state of a title texture, made on first use.
 fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
     let texture = &copy.texture;
-    // Asked before the table is locked: the sweep lets go of a staging
-    // buffer with its texture's host side locked, in that order.
-    let on_demand = crate::resource::host_tiled(resource).is_some();
+    let on_demand = copy.tiled.is_some();
+    let first = copy.tiled.as_ref().map_or(first, |tiled| tiled.staging_from(first));
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     let map = map.get_or_insert_with(HashMap::new);
     if let Some(s) = map.get(&(resource as usize))
@@ -2413,6 +2439,35 @@ mod title_memory_tests {
 mod prelude_upload_tests {
     use super::claim_upload;
     use std::sync::atomic::{AtomicBool, Ordering::Release};
+
+    #[test]
+    fn held_mips_do_not_extend_above_the_recorded_upload() {
+        use victory_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let layout = Layout::new(&Desc {
+            dimension: Dimension::Tex2d,
+            width: 2048, height: 2048, depth: 1, mips: 11,
+            element_bytes: 4, block: 1, samples: 1, swizzle: Swizzle::SW_64KB_S,
+        }).unwrap();
+        let all = (1u32 << 11) - 1;
+        // A sharper view appeared after the list recorded mips 2..11.
+        // Even if all title pages are now mapped, no tile for 0 or 1
+        // should be allocated and exposed using this staging buffer.
+        assert_eq!(super::Staging::held_in(&layout, 2, [0, u64::MAX], |_, _| true), all & !3);
+        assert_eq!(super::Staging::held_in(&layout, 2, [4, u64::MAX], |_, _| true), all & !15);
+    }
+
+    #[test]
+    fn sparse_zeros_do_not_claim_that_old_texels_were_replaced() {
+        let mut last = super::Last::default();
+        assert!(last.changed_source(&[0x5a; 64], false));
+        // Missing pages read as zeros but refresh deliberately keeps staging.
+        assert!(!last.changed_source(&[0; 64], true));
+        assert_eq!(last.hash, Some(super::digest(&[0x5a; 64])));
+        // When the complete texture arrives and is genuinely all zeros,
+        // that content must be uploaded rather than mistaken for a repeat.
+        assert!(last.changed_source(&[0; 64], false));
+        assert!(!last.changed_source(&[0; 64], false));
+    }
 
     #[test]
     fn first_upload_clean_skip_and_immediate_same_frame_reupload() {

@@ -13,6 +13,8 @@
 //! `VICTORY_POP_FOLDER=<folder>`: the three pictures around a frame with
 //! blips (at most 200 times) are saved there, 640 wide; with
 //! `VICTORY_POP_ALL=1` every frame's is.
+//! Flagged frames also report changes in streaming counters over the same
+//! two presents. They describe the whole scene, not the texture of a block.
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
@@ -69,6 +71,7 @@ struct Job {
     flown: u64,
     ms: u64,
     causes: [u64; 4],
+    streaming: [u64; 5],
     phase: usize,
     /// `crate::list::totals` when the frame was presented.
     counts: [u64; 3],
@@ -201,6 +204,13 @@ pub(crate) fn sent(taken: Taken, flown: u64, frame: u64) {
         flown,
         ms: crate::host::now_ms(),
         causes: crate::descriptor::host::pop_causes(),
+        streaming: [
+            crate::resource::KINDS[2].load(Relaxed),
+            crate::resource::KINDS[4].load(Relaxed),
+            crate::draw::HEAP_TEXTURES.load(Relaxed),
+            crate::draw::HEAP_TEXTURE_BYTES.load(Relaxed),
+            crate::draw::HEAP_TEXTURES_PARTLY[1].load(Relaxed),
+        ],
         phase: usize::from(crate::ab::pick("VICTORY_KEEP_SHOWN").unwrap_or(false))
             + 2 * usize::from(crate::ab::pick("VICTORY_UPLOAD_AHEAD").unwrap_or(false)),
         counts: crate::list::totals(),
@@ -224,6 +234,7 @@ struct Picture {
     frame: u64,
     ms: u64,
     causes: [u64; 4],
+    streaming: [u64; 5],
     phase: usize,
     counts: [u64; 3],
     rgb: Vec<u8>,
@@ -363,7 +374,7 @@ fn watch(from: &mpsc::Receiver<Job>) {
                 d[2]
             );
         }
-        last.push_back(Picture { frame, ms, causes, phase, counts, rgb, half, changed, saved: false });
+        last.push_back(Picture { frame, ms, causes, streaming: job.streaming, phase, counts, rgb, half, changed, saved: false });
         if all && let Some(p) = last.back_mut() {
             save(p);
         }
@@ -382,8 +393,11 @@ fn watch(from: &mpsc::Receiver<Job>) {
             side.lone += lone.len() as u64;
             side.lone_frames += u64::from(!lone.is_empty());
             if blips > 0 || lone.len() > 1 || steps.is_some_and(|s| s > 0) {
-                let since: Vec<u64> = now.causes.iter().zip(&first.causes).map(|(a, b)| a.saturating_sub(*b)).collect();
+                let since: [u64; 4] = std::array::from_fn(|i| now.causes[i].saturating_sub(first.causes[i]));
+                let [evicted, remade, index_uploads, index_source_bytes, partial_uploads]: [u64; 5] =
+                    std::array::from_fn(|i| now.streaming[i].saturating_sub(first.streaming[i]));
                 tracing::info!(
+                    evicted, remade, index_uploads, index_source_bytes, partial_uploads,
                     "pop watch: frame {} at {:.2} s: {blips} blips, {steps:?} steps, lone blocks {lone:?}; in the two frames before it [made null for another texture, kept, neutral, stale] {since:?}",
                     now.frame,
                     now.ms as f64 / 1e3

@@ -6092,11 +6092,25 @@ impl Host {
             batch.refresh_ahead(runs, |list, i| own.as_ref().is_some_and(|own| own.takes(list, i)));
         }
         stage.next("submit: the lists' steps");
+        static TRACE_UPLOADS: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+            std::env::var_os("VICTORY_LEVELS_TRACE").is_some_and(|v| v == "1")
+        });
+        let mapping_calls = (*TRACE_UPLOADS).then(|| crate::tiles::STATS[6].load(Ordering::Relaxed));
+        let (mut upload_bytes, mut reserved_upload_bytes) = (0u64, 0u64);
         #[cfg_attr(not(feature = "diagnostics"), allow(clippy::unused_enumerate_index))]
         for (_run, list) in runs.iter().enumerate() {
             let uploads = list.run_deferred(&mut batch, &air, |i| own.as_ref().is_some_and(|own| own.takes(list, i)));
             firsts.push(lists.len());
             if let Some(prelude) = list.prelude(&uploads) {
+                if mapping_calls.is_some() {
+                    for (upload, (_, levels)) in &uploads {
+                        let bytes = upload.payload_bytes(*levels);
+                        upload_bytes += bytes;
+                        if upload.copy.tiled.is_some() {
+                            reserved_upload_bytes += bytes;
+                        }
+                    }
+                }
                 #[cfg(feature = "diagnostics")]
                 marks.push((lists.len(), crate::copystat::Timed::Prelude));
                 lists.push(Some(prelude));
@@ -6110,6 +6124,17 @@ impl Host {
                 },
             ));
             lists.push(list.list.cast().ok());
+        }
+        if let Some(before) = mapping_calls {
+            let mappings = crate::tiles::STATS[6].load(Ordering::Relaxed) - before;
+            if upload_bytes != 0 || mappings != 0 {
+                tracing::info!(
+                    submission = this_submission,
+                    outstanding_including_this = this_submission.saturating_sub(FINISHED.load(Ordering::Acquire)),
+                    upload_bytes, reserved_upload_bytes, mappings,
+                    "staged texture copies prepared for the direct queue"
+                );
+            }
         }
         batch.fill();
         stage.next("submit: the last refreshes");
