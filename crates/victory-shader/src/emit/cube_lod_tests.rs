@@ -27,26 +27,32 @@ fn guest_cube_gradient_selects_mip_by_footprint() {
     ];
     let cases = [
         // image_sample_d: successive XY footprints (in texels).
-        (0x22, 1.0, 0.0, 0.0),
-        (0x22, 2.0, 0.0, 1.0),
-        (0x22, 16.0, 0.0, 4.0),
-        (0x22, 0.000001, 0.0, 0.0),
-        (0x22, 0.0, 0.0, 0.0),
+        (0x22, 1.0, 0.0, 0.0, 0.0),
+        (0x22, 2.0, 0.0, 1.0, 0.0),
+        (0x22, 16.0, 0.0, 4.0, 0.0),
+        (0x22, 0.000001, 0.0, 0.0, 0.0),
+        (0x22, 0.0, 0.0, 0.0, 0.0),
         // image_sample_d_cl: an instruction-specified minimum level.
-        (0x23, 1.0, 3.0, 3.0),
-        (0x23, 16.0, 2.0, 4.0),
-        (0x23, 0.0, 2.0, 2.0),
+        (0x23, 1.0, 3.0, 3.0, 0.0),
+        (0x23, 16.0, 2.0, 4.0, 0.0),
+        (0x23, 0.0, 2.0, 2.0, 0.0),
         // image_sample_l and image_sample_lz: the level is given directly.
-        (0x24, 0.0, 2.0, 2.0),
-        (0x27, 0.0, 0.0, 0.0),
+        (0x24, 0.0, 2.0, 2.0, 0.0),
+        (0x27, 0.0, 0.0, 0.0, 0.0),
+        // The gradient transform must work on every cube face.
+        (0x22, 2.0, 0.0, 1.0, 1.0),
+        (0x22, 2.0, 0.0, 1.0, 2.0),
+        (0x22, 2.0, 0.0, 1.0, 3.0),
+        (0x22, 2.0, 0.0, 1.0, 4.0),
+        (0x22, 2.0, 0.0, 1.0, 5.0),
     ];
-    for (i, &(op, footprint, lod, _)) in cases.iter().enumerate() {
+    for (i, &(op, footprint, lod, _, face)) in cases.iter().enumerate() {
         let delta = footprint / SIZE as f32;
         let mut addr = Vec::new();
         if op == 0x22 || op == 0x23 {
             addr.extend([delta, 0.0, 0.0, delta]); // derivatives along the face
         }
-        addr.extend([1.5f32, 1.5, 0.0]); // positive X face, center
+        addr.extend([1.5f32, 1.5, face]); // center of the selected face
         if op == 0x23 || op == 0x24 {
             addr.push(lod);
         }
@@ -114,26 +120,36 @@ fn guest_cube_gradient_selects_mip_by_footprint() {
             continue;
         };
         let (root, pso) = host.compute_pipeline(&shader).unwrap();
-        let out = host
-            .dispatch(
-                &root,
-                &pso,
-                &Dispatch {
-                    roots: vec![(
-                        0,
-                        Root::Constants(vec![0; shader.user_data_dwords() as usize]),
-                    )],
-                    views: &[
-                        View::Cube(SIZE as u32, MIPS, &texels),
-                        View::RawUav(cases.len() as u32),
-                    ],
-                    samplers: &[sampler],
-                    groups: [1, 1, 1],
-                },
-            )
-            .unwrap();
-        let levels: Vec<_> = out[0].iter().copied().map(f32::from_bits).collect();
-        let expected = cases.map(|(_, _, _, mip)| mip);
-        assert_eq!(levels.as_slice(), expected, "{name}");
+        for bias in [0.0, 1.0] {
+            let sampler = D3D12_SAMPLER_DESC { MipLODBias: bias, ..sampler };
+            let out = host
+                .dispatch(
+                    &root,
+                    &pso,
+                    &Dispatch {
+                        roots: vec![(
+                            0,
+                            Root::Constants(vec![0; shader.user_data_dwords() as usize]),
+                        )],
+                        views: &[
+                            View::Cube(SIZE as u32, MIPS, &texels),
+                            View::RawUav(cases.len() as u32),
+                        ],
+                        samplers: &[sampler],
+                        groups: [1, 1, 1],
+                    },
+                )
+                .unwrap();
+            let levels: Vec<_> = out[0].iter().copied().map(f32::from_bits).collect();
+            if bias == 0.0 {
+                let expected = cases.map(|(_, _, _, mip, _)| mip);
+                assert_eq!(levels.as_slice(), expected, "{name}");
+            } else {
+                // Explicit gradients use the sampler's bias; SampleLevel does not.
+                assert_eq!(&levels[..3], &[1.0, 2.0, 5.0], "{name}");
+                assert_eq!(&levels[8..10], &[2.0, 0.0], "{name}");
+                assert_eq!(&levels[10..], &[2.0; 5], "{name}");
+            }
+        }
     }
 }

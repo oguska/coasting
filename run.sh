@@ -80,6 +80,9 @@ if [ -f "$root/run.conf" ]; then
   set +a
 fi
 for kv in "$@"; do case "$kv" in *=*) export "$kv";; esac; done
+if [ "${LSFGVK:-0}" = 1 ]; then
+  unset DISABLE_LSFGVK
+fi
 if [ "$mode" = play ] && [ "${VICTORY_BVH_BUILDER:-0}" = 1 ] && [ -z "${VICTORY_AMBIENT_RT+x}" ]; then
   export VICTORY_AMBIENT_RT=0.7,1.5
 fi

@@ -12461,6 +12461,7 @@ impl<'a> Lower<'a> {
                 let x = addr_packed(self, coord_base, k)?;
                 *slot = to_float(self, x);
             }
+            let cube_face = cs[2];
             if kind == 5 {
                 let dir = self.cube_direction(cs[0], cs[1], cs[2]);
                 cs[..3].copy_from_slice(&dir);
@@ -12652,54 +12653,19 @@ impl<'a> Lower<'a> {
                         call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
                     }
                 }
-                63 if kind == 5 => {
-                    // A cube with explicit gradients: the host wants them
-                    // as changes of the direction, the console gives the
-                    // changes of the face coordinates (the face is one
-                    // unit wide). The level they select is taken from the
-                    // longer of the two, in texels, and sampled directly.
-                    // shortcut: no anisotropic filtering for these samples
-                    // (the longer axis alone decides the level).
-                    let mut len = [fu; 2];
-                    for (axis, slot) in len.iter_mut().enumerate() {
-                        let mut sum = self.s.m.f32(0);
-                        for k in 0..2 {
-                            let x = addr_packed(self, first + axis * deriv_regs, k)?;
-                            let x = to_float(self, x);
-                            let sq = self.s.m.bin(c, Bin::Mul, x, x);
-                            sum = self.s.m.bin(c, Bin::Add, sum, sq);
-                        }
-                        *slot = self.unary(24, sum); // square root
-                    }
-                    let longer = self.binary(35, len[0], len[1]); // maximum
-                    let i32t = self.s.t.i32;
-                    let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
-                    let z = self.s.m.i32(0);
-                    let d = self
-                        .s
-                        .op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, z]);
-                    let width = self.s.m.extract(c, d, 0);
-                    let width = self.s.m.cast(c, Cast::UiToFp, width, self.s.t.f32);
-                    let texels = self.s.m.bin(c, Bin::Mul, longer, width);
-                    // DXIL's logarithm is the one to base 2 (it was taken for
-                    // the natural one: every level came out 1.44 times too
-                    // high; DexNom/VIctory 921d8d3b). A length of 0 gives
-                    // minus infinity, which the sampler clamps to level 0.
-                    // SampleLevel takes no clamp: the instruction's least
-                    // level is applied here.
-                    let lod = self.unary(23, texels);
-                    let lod = if has_cl { self.binary(35, lod, clamp) } else { lod };
-                    args.extend(&os);
-                    args.push(lod);
-                    call_sample(self, "sampleLevel.f32", 62, &args, &mut gathered)
-                }
                 63 => {
                     let mut g = vec![fu; 6];
-                    for k in 0..spatial {
+                    for k in 0..grads {
                         let x = addr_packed(self, first, k)?;
                         g[k] = to_float(self, x);
                         let y = addr_packed(self, first + deriv_regs, k)?;
                         g[3 + k] = to_float(self, y);
+                    }
+                    if kind == 5 {
+                        let dx = self.cube_gradient(g[0], g[1], cube_face);
+                        let dy = self.cube_gradient(g[3], g[4], cube_face);
+                        g[..3].copy_from_slice(&dx);
+                        g[3..].copy_from_slice(&dy);
                     }
                     args.extend(&os);
                     args.extend(g);
@@ -12910,6 +12876,32 @@ impl<'a> Lower<'a> {
             [one, mone, u, u, u, nu],
             [nv, nv, one, mone, nv, nv],
             [nu, u, v, nv, one, mone],
+        ];
+        table.map(|row| {
+            let mut r = row[0];
+            for (n, &x) in row.iter().enumerate().skip(1) {
+                let kn = self.s.m.i32(n as u32);
+                let is = self.s.m.cmp(c, pred::EQ, f, kn);
+                r = self.s.m.select(c, is, x, r);
+            }
+            r
+        })
+    }
+
+    /// Convert face-coordinate gradients to derivatives of the cube direction.
+    fn cube_gradient(&mut self, ds: V, dt: V, face: V) -> [V; 3] {
+        let c = self.cur;
+        let two = self.s.m.f32(2.0f32.to_bits());
+        let u = self.s.m.bin(c, Bin::Mul, ds, two);
+        let v = self.s.m.bin(c, Bin::Mul, dt, two);
+        let zero = self.s.m.f32(0);
+        let nu = self.s.m.bin(c, Bin::Sub, zero, u);
+        let nv = self.s.m.bin(c, Bin::Sub, zero, v);
+        let f = self.s.m.cast(c, Cast::FpToUi, face, self.s.t.i32);
+        let table = [
+            [zero, zero, u, u, u, nu],
+            [nv, nv, zero, zero, nv, nv],
+            [nu, u, v, nv, zero, zero],
         ];
         table.map(|row| {
             let mut r = row[0];

@@ -1,9 +1,10 @@
 # Diagnostic runs
 
-Runtime options for validating gameplay against the tracked issues. All use a
-normal **release** build (`./build.sh`); none need the `diag` profile unless
-noted. Pass them either as trailing `VAR=value` arguments or as plain
-`KEY=value` lines in `run.conf` (that file is `set -a` sourced).
+Popwatch and visual replay require a **diagnostics** build. Build it with
+`PROFILE=diag ./build.sh`, then select it explicitly with
+`EXE="$PWD/target/x86_64-pc-windows-msvc/diag/victory.exe"` when launching.
+Pass runtime options as trailing `VAR=value` arguments or as quoted
+`KEY=value` lines in `run.conf` (that file is sourced by Bash).
 
 ```bash
 ./run.sh play VAR=value VAR=value ...
@@ -13,8 +14,8 @@ Paths that the game writes (capture folders, popwatch pictures) must be
 **Windows-visible**: the process runs under Wine, so use a `Z:\...` path
 (`Z:` maps the Linux filesystem). Create the folder first.
 
-Run output is teed to `$state/run/play-<timestamp>.log`, also symlinked at
-`$state/run/last.log`.
+When the launcher creates a log, it writes to `local/run/play-<timestamp>.log`
+and links `local/run/last.log`. Otherwise, output goes to the terminal.
 
 ## Popwatch — textures that pop
 
@@ -24,14 +25,20 @@ block-by-block against its neighbours.
 | Variable | Value | Meaning |
 |----------|-------|---------|
 | `VICTORY_POP_WATCH` | `10-20,30-40` | Watch frames during these **seconds-since-start** ranges. Comma-separated `<from>-<to>`. |
-| `VICTORY_POP_FOLDER` | `Z:\...\pop` | Save the 3 pictures around each flagged frame here (640 px wide, at most 200). |
-| `VICTORY_POP_ALL` | `1` | Save every frame's triple, not only flagged ones. |
+| `VICTORY_POP_FOLDER` | `Z:\...\pop` | Save pictures around detected blips, lone blocks or steps (640 px wide, at most 200 sets). |
+| `VICTORY_POP_ALL` | `1` | Save each captured frame, including frames without a detected event. |
 
 ```bash
+PROFILE=diag ./build.sh
 mkdir -p local/pop
-./run.sh play VICTORY_POP_WATCH=10-20,30-40 \
-              'VICTORY_POP_FOLDER=Z:\home\oguska\Projects\Code\coasting\local\pop'
+./run.sh play "EXE=$PWD/target/x86_64-pc-windows-msvc/diag/victory.exe" \
+  VICTORY_POP_WATCH=120-150 VICTORY_POP_ALL=1 \
+  'VICTORY_POP_FOLDER=Z:\home\oguska\Projects\Code\coasting\local\pop'
 ```
+
+Choose the time window to cover gameplay: times are measured from process start,
+not from loading a save. Without `VICTORY_POP_ALL=1`, no pictures are saved if
+no qualifying event is detected. Readbacks and saving affect performance.
 
 Logged in the run log, per range:
 
@@ -60,10 +67,11 @@ Capture at runtime:
 | `VICTORY_RECORD_FRAMES` | `1` | How many frames to record. |
 | `VICTORY_RECORD_ALWAYS` | `1` | Record continuously. |
 
-Replay offline (release binary):
+Replay offline using the diagnostics binary under Wine:
 
 ```bash
-./target/x86_64-pc-windows-msvc/release/victory.exe replay <capture> \
+source env.sh
+"$WINE_BIN" target/x86_64-pc-windows-msvc/diag/victory.exe replay <capture> \
     --loops 1 --timing detailed --image <out.png>
 ```
 

@@ -147,6 +147,7 @@ After your first gameplay session, warm the recorded host pipelines once to cut 
 | `VICTORY_AMBIENT_MOST` | `2.2` | Max multiplier for RT-off diffuse probe leftover light (`4.0` = upstream) |
 | `CONSOLE` | `series-x` | `series-s` for lighter Series S profile |
 | `VICTORY_FSR_4K` | unset | `performance` / `balanced` / `quality` (requires `./setup.sh fsr4`, Frame Gen OFF) |
+| `LSFGVK` | `0` | `1` allows the separately installed and configured LSFG-VK layer; does not enable native FSR Frame Generation |
 | `VICTORY_RECORDS` | `1` | `0` fixes main-character face skin artifact (slightly slower) |
 | `VICTORY_BVH_BUILDER` | `0` | `1` enables experimental Ray Tracing |
 | `VICTORY_PANEL` | `1` | `compact` or `0` to change initial HUD state |
@@ -161,7 +162,8 @@ After your first gameplay session, warm the recorded host pipelines once to cut 
 - **VRAM Budget & Streaming Fixes**: Caps ReBAR unified-memory reservation (`VICTORY_UNIFIED_VRAM_MB=1024`), always reclaims empty 64 MiB texture/staging pool heaps asynchronously via `host::retire()`, drives eviction from real DXGI VRAM (`80/86/92%` → `76/78/80%` below the `86%` admission line), releases unused RT reserve after 20 s, and logs live `pool / staging / vram / shared MB`.
 - **RADV GPUVM Fault Fix (`0x887A0005`) & Boot Fixes**: Async `host::retire()` on pool and tile heaps (`REST=5000 ms`, `bury_lag=128`), black boot window (`GCLP_HBRBACKGROUND` + `WM_ERASEBKGND`), 8 MiB pipeline compiler stacks, and `warm-bad.txt` hung-shader skipping.
 - **Lighting, Reflections & Opt-In Shader Guards (RT OFF)**: `Role::Reflected`, `Role::ReflectedAlpha`, `VICTORY_AMBIENT_REFLECT_IN`, `VICTORY_AMBIENT_BLUE_FILTER=1`, `VICTORY_AMBIENT_MOST=2.2`, plus opt-in `VICTORY_NAN_GUARD=1` (Neptune `25fbf69`) & `VICTORY_EARLY_DEPTH=1` (myokex `c3723f3`).
-- **Desktop UX & Scheduling**: Below-normal priority for thin command-list (`10` threads) and DirectStorage (`8` threads) workers, compact top-right TrueType `coastingVI | xmem` HUD, Vertex Native KB+M, static title `coastingVI | ForAllTheDogs`, Frame Gen strictly OFF (`DISABLE_LSFGVK=1`).
+- **Recent PRBC fixes (merged on `sex`)**: Texture-pool allocation now cuts space from partial blocks before empty ones and chooses the fullest fitting tile heap (`40b762d`, `27d42f5`); texture read-back/reuse and stale small-texture cases were addressed (`bbaf71d`, `1a29323`, `77feab2`); frame pacing and pipeline-worker recovery were updated (`1580307`, `bd2d8b8`). Treat these as mitigations, not proof that the related VRAM, streaming, or frametime issues are resolved; validate with the same workloads listed below.
+
 
 ---
 
@@ -174,15 +176,15 @@ After your first gameplay session, warm the recorded host pipelines once to cut 
 - **Frametime dips while driving fast**: Dense city intersections and fast vehicle traversal can still dip below 30 FPS due to draw-count spikes and CPU command-list/streaming load (`VICTORY_FRAME_INTERVAL_MS=33` smooths pacing).
 - **`VICTORY_LEVELS_ON_DEMAND=1` crashes on RADV + xmem**: Overflows `radv/amdgpu` command-submission memory (`Not enough memory for command submission.` / `0x887A0005`) during loading. Keep `VICTORY_LEVELS_ON_DEMAND=0`.
 - **Main-character face skin artifact with `VICTORY_RECORDS=1`**: Set `VICTORY_RECORDS=0` as a workaround (slight FPS cost).
-- **Ray Tracing (`VICTORY_BVH_BUILDER=1`)**: Experimental; heavy GPU cost and ~40 RT shaders hang ACO on RADV (skipped via `warm-bad.txt`).
+- **Potential shader conversion overflow**: `v_cvt_flr_i32_f32` and `v_cvt_rpi_i32_f32` cast rounded floats before handling infinities or finite values outside the signed 32-bit range. The later saturation logic handles NaNs only; out-of-range results may be incorrect (`crates/victory-shader/src/emit/lower.rs`, introduced in `2957041`; tracked in [issue #12](https://github.com/oguska/coasting/issues/12)). Not reproduced on hardware.
 
 ### Fix and validation order
 
 Run the diagnostic captures (Popwatch, visual replay, levels trace) with the
 options in [diagnostic.md](diagnostic.md).
 
-1. **[VRAM fragmentation](https://github.com/oguska/coasting/issues/1):** The allocator prefers eligible partial heaps to empty ones. The free-byte counter excludes pieces still in their five-second reuse delay; it is not a measure of the largest contiguous hole. Compare pool MiB, peak VRAM and evictions on the same five-minute drive.
-2. **[Streaming](https://github.com/oguska/coasting/issues/2) and [driving dips](https://github.com/oguska/coasting/issues/5):** Correlate missing mips with evictions. Release builds no longer collect the indirect-argument address histogram on every draw; use `diag` for that breakdown. Compare individual frame times, not percentiles of interval-average FPS.
+1. **[VRAM fragmentation](https://github.com/oguska/coasting/issues/1):** PRBC fixes now prefer cutting partial blocks and reserving tiles from the fullest fitting heap (`40b762d`, `27d42f5`); not yet validated on a comparable five-minute drive. The free-byte counter excludes pieces still in their five-second reuse delay; it is not a measure of the largest contiguous hole. Compare pool MiB, peak VRAM and evictions.
+2. **[Streaming](https://github.com/oguska/coasting/issues/2) and [driving dips](https://github.com/oguska/coasting/issues/5):** PRBC fixes cover reused/stale texture readbacks and small UAV texture copies (`1a29323`, `bbaf71d`, `77feab2`); verify whether pop-in/flicker improves. Release builds no longer collect the indirect-argument address histogram on every draw; use `diag` for that breakdown. Compare individual frame times, not percentiles of interval-average FPS.
 3. **[On-demand levels](https://github.com/oguska/coasting/issues/6):** Keep disabled by default. For an explicit loading trial, `VICTORY_LEVELS_BATCH_MB=64` caps new title-upload mappings across unfinished submissions; it does not cap all RADV memory. `VICTORY_LEVELS_TRACE=1` records payload size, mapping calls and submission depth. Compare using the same save before reconsidering the default.
 4. **[Face skin](https://github.com/oguska/coasting/issues/7):** Canonical descriptor holds now survive a concurrent reclaim and are released on heap teardown (based on [upstream PR #1](https://codeberg.org/erry/coasting/pulls/1)). Keep the records-off workaround until matched close-ups confirm the visual result.
 5. **[RT-off shadows](https://github.com/oguska/coasting/issues/3) and [reflections](https://github.com/oguska/coasting/issues/4):** Capture the same view on both sides of the shadow cutoff; the alternate cascade biases affect cache warming, not draw distance. For flicker, compare consecutive frames. The named reflection clamp now skips ambiguous UAV bindings instead of writing the first matching image.
