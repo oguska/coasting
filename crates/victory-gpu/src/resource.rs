@@ -125,6 +125,17 @@ pub(crate) struct AllocationInfo {
     alignment: u64,
 }
 
+#[cfg(test)]
+pub(crate) fn readback_test_descriptions() -> (HeapProperties, ResourceDesc) {
+    (
+        HeapProperties { kind: 1, cpu_pages: 0, pool: 0, creation_nodes: 0, visible_nodes: 0 },
+        ResourceDesc {
+            dimension: 3, alignment: 0, width: 256, height: 256, depth_or_array_size: 1,
+            mip_levels: 1, format: 41, sample_count: 1, sample_quality: 0, layout: 0, flags: 4,
+        },
+    )
+}
+
 const _: () = assert!(size_of::<HeapProperties>() == 20);
 const _: () = assert!(size_of::<HeapDesc>() == 48);
 const _: () = assert!(size_of::<ResourceDesc>() == 56);
@@ -1496,6 +1507,26 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// A title texture held alive by an owned reference ([`alias_of`]); the
+/// reference is let go when this is dropped (fork pull request #1336).
+#[cfg(windows)]
+pub(crate) struct Held(This);
+
+#[cfg(windows)]
+impl Held {
+    /// The texture the handle keeps alive.
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        crate::object::release_boxed::<Resource>(self.0);
+    }
+}
+
 /// The title textures the host renders to or writes (targets, depth,
 /// unordered access), by the address of their memory: what a view the
 /// title places in that memory in another format shows ([`alias_of`]). A
@@ -1524,8 +1555,27 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// all zeros from a first stage that held light (run 88).
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
 /// of one level and one layer, as at first.
+///
+/// The texture is pinned under the table's lock and handed back held: once
+/// the lock is let go the title can drop its last reference while the
+/// caller's alias copy still needs it. One already being released is not
+/// returned (fork pull request #1336, via VIctory-NVIDIA 74d6f240).
 #[cfg(windows)]
-pub(crate) fn alias_of(this: This) -> Option<This> {
+pub(crate) fn alias_of(this: This) -> Option<Held> {
+    alias_with(this, |other| crate::object::add_ref_alive(other).then(|| Held(other))).flatten()
+}
+
+/// Whether [`alias_of`] would find a texture for `this`, for callers that
+/// only ask: nothing is pinned.
+#[cfg(windows)]
+pub(crate) fn is_aliased(this: This) -> bool {
+    alias_with(this, |_| ()).is_some()
+}
+
+/// The lookup behind [`alias_of`]: `found` runs on the texture while the
+/// table's lock is still held.
+#[cfg(windows)]
+fn alias_with<R>(this: This, found: impl FnOnce(This) -> R) -> Option<R> {
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
@@ -1586,7 +1636,8 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
             );
         }
     }
-    same.then_some(other)
+    // (Still under `targets`: a texture leaves the table before it is freed.)
+    same.then(|| found(other))
 }
 
 /// Says (once per kind of pair, at most 64 lines) that the texture the
@@ -1661,6 +1712,62 @@ fn fills(desc: &ResourceDesc) -> bool {
 #[cfg(windows)]
 pub(crate) fn title_fills(this: This) -> bool {
     !this.is_null() && fills(&resource(this).desc)
+}
+
+/// Whether a texture described by `desc` gets its host copy when a view of
+/// it is written into a view heap, instead of on its first use: one the
+/// host writes through unordered access alone (no target or depth flag)
+/// whose texels take `most` bytes or fewer.
+///
+/// A host copy is made when a list names its texture. A target or a depth
+/// texture is always named, by the list that binds it. A texture written
+/// through unordered access may never be: the title's programs can take
+/// both the view they write and the view they read from the view heap by an
+/// index they read from a buffer, and then no list names it. The terrain's
+/// virtual texture does: its page table (256x256 R16_UINT, six levels) is
+/// written by `terrain_indirection_texture:CS_UpdateIndirection` and read
+/// by the tessellated terrain's `PS_TexturedDeferred` that way. Its slot
+/// waited for a whole run and read as nothing, so every lookup gave page 0:
+/// one tile of the atlas repeated over the ground next to water, and
+/// changed as the title drew that page again.
+///
+/// The size keeps this to tables. Of the 39 such textures nothing else had
+/// made after 4,200 frames at a beach, 33 were under 1 MiB (1.9 MiB
+/// together, the page table among them); the other six took 91 MiB.
+#[cfg(windows)]
+fn made_with_view(desc: &ResourceDesc, most: u64) -> bool {
+    const TARGET_DEPTH_UNORDERED: u32 = 0x7;
+    const UNORDERED: u32 = 0x4;
+    if desc.dimension == BUFFER || desc.flags & TARGET_DEPTH_UNORDERED != UNORDERED {
+        return false;
+    }
+    let Some((bytes, block)) = element(desc.format) else {
+        return false;
+    };
+    let first = desc.width.div_ceil(block)
+        * u64::from(desc.height).div_ceil(block)
+        * bytes
+        * u64::from(desc.depth_or_array_size.max(1))
+        * u64::from(desc.sample_count.max(1));
+    // (All levels are a third more than the first.)
+    let all = if desc.mip_levels == 1 { first } else { first + first / 3 };
+    all <= most
+}
+
+/// Whether texture `this` gets its host copy when a view of it is written
+/// into a view heap ([`made_with_view`]). `VICTORY_UNORDERED_NOW_KB` is the
+/// most its texels take, 1024 by default; 0: none does, as before.
+#[cfg(windows)]
+pub(crate) fn made_with_its_view(this: This) -> bool {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    let most = *MOST.get_or_init(|| {
+        std::env::var("VICTORY_UNORDERED_NOW_KB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(1024)
+            << 10
+    });
+    !this.is_null() && most > 0 && made_with_view(&resource(this).desc, most)
 }
 
 /// Whether `this` is a texture whose host copy is not made yet (and may
@@ -1755,7 +1862,7 @@ fn hosted_for(this: This, make: bool, fit: Option<(u32, &std::cell::Cell<bool>)>
         // pick by index among them.
         let mut base = 0;
         let mut prefill = None;
-        if texture.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && alias_of(this).is_none() {
+        if texture.is_none() && shape_fits && r.host.placed.load(Relaxed) && held_only() && !is_aliased(this) {
             let wanted = r.host.wanted.load(Relaxed);
             let viewed = crate::descriptor::host::first_viewed(r.data() as u64).unwrap_or(u32::MAX);
             let first = wanted.min(viewed);
@@ -2246,6 +2353,16 @@ static REFAULT: [std::sync::atomic::AtomicU64; 4] = [const { std::sync::atomic::
 /// Called before a submission starts, by the thread that submits.
 /// `VICTORY_TEXTURE_SWEEP=0` lets nothing go.
 #[cfg(windows)]
+/// The textures the idle sweep looks at next: from its cursor on, or from
+/// the start when nothing is left past the cursor (the last batch ended at
+/// the final address, or the rest were released; Vertex 898c40cb: the sweep
+/// never wrapped and idle copies stayed).
+fn sweep_batch(all: &std::collections::BTreeSet<usize>, from: usize, limit: usize) -> impl Iterator<Item = usize> + '_ {
+    let tail = all.range(from..);
+    let batch = if from != 0 && tail.clone().next().is_none() { all.range(..) } else { tail };
+    batch.take(limit).copied()
+}
+
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
@@ -2328,7 +2445,7 @@ pub(crate) fn let_go_idle() {
     let from = if part == PART { FROM.load(Relaxed) } else { 0 };
     let mut looked = 0;
     let began = crate::clock::Instant::now();
-    for at in all.range(from..).take(part).copied().chain(by_age.iter().map(|&(_, at)| at)) {
+    for at in sweep_batch(&all, from, part).chain(by_age.iter().map(|&(_, at)| at)) {
         if bytes >= most {
             break;
         }
@@ -3670,6 +3787,34 @@ mod tests {
             layout: 1,
             flags: 0,
         }
+    }
+
+    /// The terrain's page table (unordered access alone, 175 KiB with its
+    /// levels) is made with its view; a target, a depth texture, a texture
+    /// the title fills, a buffer and a big unordered-access texture wait
+    /// for their first use, and a limit of 0 leaves all to wait.
+    #[test]
+    fn small_unordered_textures_are_made_with_their_views() {
+        const MIB: u64 = 1 << 20;
+        let with = |d: ResourceDesc, flags: u32| ResourceDesc { flags, ..d };
+        let page_table = with(texture(256, 256, 57, 6), 0x4);
+        assert!(made_with_view(&page_table, MIB));
+        assert!(!made_with_view(&page_table, 0));
+        // 256 x 256 x 2 bytes and a third: over 170 KiB, under 175.
+        assert!(!made_with_view(&page_table, 170 << 10));
+        assert!(made_with_view(&page_table, 175 << 10));
+        // Named by the lists that bind them: target, depth, target with unordered access.
+        for flags in [0x1, 0x2, 0x5] {
+            assert!(!made_with_view(&with(texture(256, 256, 57, 6), flags), MIB), "flags {flags:#x}");
+        }
+        // Filled by the title: the texture pass makes it.
+        assert!(!made_with_view(&texture(256, 256, 57, 6), MIB));
+        assert!(!made_with_view(&with(buffer(4096), 0x4), MIB));
+        // A full-screen half-float texture (28.8 MiB at 2560x1440) waits.
+        assert!(!made_with_view(&with(texture(2560, 1440, 10, 1), 0x4), MIB));
+        // Block-compressed: by blocks (1024x1024 BC1 is 512 KiB).
+        assert!(made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), 512 << 10));
+        assert!(!made_with_view(&with(texture(1024, 1024, 71, 1), 0x4), (512 << 10) - 1));
     }
 
     fn texture(width: u64, height: u32, format: u32, mips: u16) -> ResourceDesc {

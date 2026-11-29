@@ -704,14 +704,27 @@ pub(crate) fn begun_before(texture: &ID3D12Resource) -> Option<u64> {
 }
 
 /// Makes `texture` give `piece` back when the last reference to it goes.
+const RECLAIM_KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
+
+/// Whether `texture` was placed in a pool block, so that an aliasing
+/// barrier on it is legal: a committed texture made when no block had room
+/// must not get one (the list's `Close` fails with `E_INVALIDARG`).
+pub(crate) fn is_pooled(texture: &ID3D12Resource) -> bool {
+    if !on() {
+        return false;
+    }
+    let mut size = 0u32;
+    // SAFETY: asking with no buffer writes only `size` and takes no reference.
+    unsafe { texture.GetPrivateData(&RECLAIM_KEY, &mut size, None).is_ok() }
+}
+
 fn give_back_with(texture: &ID3D12Resource, piece: Piece) {
-    const KEY: GUID = GUID::from_u128(0x6f0e2f0c_5a59_4b1e_9a3f_7f4d2c9be713);
     let made = Box::into_raw(Box::new(Reclaim { methods: &RECLAIM.0, references: AtomicU32::new(1), piece }));
     // SAFETY: a COM object of ours with one reference, which this takes and
     // drops at the end; the texture takes its own.
     unsafe {
         let object = IUnknown::from_raw(made.cast());
-        if texture.SetPrivateDataInterface(&KEY, &object).is_err() {
+        if texture.SetPrivateDataInterface(&RECLAIM_KEY, &object).is_err() {
             // Never given back: the piece stays taken, nothing is reused
             // under a texture that may be alive.
             std::mem::forget(object);

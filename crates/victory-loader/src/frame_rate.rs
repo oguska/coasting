@@ -71,6 +71,15 @@ pub fn title_rate(interval_ms: f64, title_fps: Option<&str>) -> Option<u32> {
     }
 }
 
+/// The rate the simulation's shortest step is made of with our light frames
+/// at `light` a second (`VICTORY_FPS`; 0: no limit) and the title given
+/// `title` (if it is): the faster of the two, 1000 for no limit (libs/main
+/// 827b08ca).
+pub fn step_rate(title: Option<u32>, light: u32) -> u32 {
+    let as_rate = |r: u32| if r == 0 { 1000 } else { r };
+    title.map_or(as_rate(light), |t| as_rate(t).max(as_rate(light)))
+}
+
 /// The frame time the title derives from a rate, in microseconds, as its
 /// code computes it (single-precision division, truncated).
 pub fn title_frame_us(rate: u32) -> u32 {
@@ -227,6 +236,15 @@ pub unsafe fn apply(base: usize, size: usize, rate: u32, sites: &[Site]) -> Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_shortest_step_follows_the_faster_rate() {
+        assert_eq!(step_rate(None, 60), 60);
+        assert_eq!(step_rate(None, 0), 1000);
+        assert_eq!(step_rate(Some(30), 60), 60);
+        assert_eq!(step_rate(Some(120), 60), 120);
+        assert_eq!(step_rate(Some(0), 60), 1000);
+    }
 
     #[test]
     fn intervals_and_rates() {

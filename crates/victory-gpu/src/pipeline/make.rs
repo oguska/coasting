@@ -77,20 +77,34 @@ impl Pending {
     }
 
     fn make(&self) {
+        self.make_with(|| {
+            if is_bad_key(&self.key) {
+                SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
+                tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
+                return None;
+            }
+            let _building = crate::timeline::span("pipeline: build a host pipeline");
+            let began = Instant::now();
+            let made = super::prepared::restoring(&self.key, || HostPipeline::new(&self.shaders, self.graphics.as_deref()));
+            super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
+            made
+        });
+    }
+
+    /// A build that panics is a pipeline not made: the worker goes on, and
+    /// whoever waits for it is told (VIctory-BigCheese 724d2d46, from
+    /// megafork af875f2).
+    fn make_with(&self, build: impl FnOnce() -> Option<HostPipeline>) {
         // Not through `OnceLock::get_or_init`: a worker the driver's compiler
         // crashed under stays inside the call for good (see [`guard_start`]),
         // and anyone else asking would wait for it forever.
         if self.made.get().is_none() {
-            let made = if is_bad_key(&self.key) {
-                SKIPPED_BAD.fetch_add(1, Ordering::Relaxed);
-                tracing::warn!(key = self.key, shaders = ?self.shaders, "not made: the driver's compiler crashed on it before");
-                None
-            } else {
-                let _building = crate::timeline::span("pipeline: build a host pipeline");
-                let began = Instant::now();
-                let made = super::prepared::restoring(&self.key, || HostPipeline::new(&self.shaders, self.graphics.as_deref()));
-                super::library::note_time(&self.key, began.elapsed().as_millis() as u64);
-                made
+            let made = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(build)) {
+                Ok(pipeline) => pipeline,
+                Err(_) => {
+                    tracing::warn!(key = self.key, shaders = ?self.shaders, "host pipeline build panicked: not made");
+                    None
+                }
             };
             let _ = self.made.set(made);
         }
@@ -294,6 +308,11 @@ fn lost(slot: usize) {
         address = format_args!("{:#x}", FAULT_ADDR[slot].load(Ordering::Relaxed)),
         "the driver's compiler crashed making a pipeline: it is left out, the worker is replaced"
     );
+    give_up(p, screens_only);
+}
+
+/// `p`, whose worker is gone, is left out for good, and the worker replaced.
+fn give_up(p: Arc<Pending>, screens_only: bool) {
     let known = bad_keys(|keys| !keys.insert(p.key.clone()));
     if !known && let Some(dir) = super::library::folder() {
         use std::io::Write;
@@ -804,13 +823,92 @@ fn workers() -> bool {
     })
 }
 
+/// A pipeline worker's stack: `VICTORY_PIPELINE_STACK_MB` (1 to 1024),
+/// else 8 MiB as before (legendary 58d1b260).
+fn worker_stack() -> usize {
+    static STACK: OnceLock<usize> = OnceLock::new();
+    *STACK.get_or_init(|| {
+        std::env::var("VICTORY_PIPELINE_STACK_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|mb| (1..=1024).contains(mb))
+            .map_or(8 << 20, |mb| mb << 20)
+    })
+}
+
+/// Under Wine, the workers are watched (`VICTORY_PIPELINE_WATCH=0`: not;
+/// `1`: on Windows too; legendary 58d1b260, from avatarmanz/VIctory-7900XTX
+/// 17061a2c). Wine ends a thread whose stack has run out with no word, where
+/// Windows ends the process; vkd3d-proton translates a pipeline's shaders on
+/// the calling thread, and six compute programs of the first scene ran out of
+/// any stack. Their pipelines stayed "being made" for good and every frame
+/// that used them waited its whole budget (287 -> 47.9 ms a frame with the
+/// watch, on an RX 7900 GRE). A worker that ends gives up the pipeline it was
+/// making, as a compiler crash does ([`lost`]), and another takes its place.
+/// Pipeline workers only: no other thread is watched.
+fn watch_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::wine::on_under_wine("VICTORY_PIPELINE_WATCH"))
+}
+
+/// The workers the watch looks after: slot, screens only, the thread.
+static WATCHED: Mutex<Vec<(usize, bool, std::thread::JoinHandle<()>)>> = Mutex::new(Vec::new());
+
+/// Watches the workers in [`WATCHED`]; started with the first one.
+fn watch_workers() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::WaitForMultipleObjects;
+    loop {
+        let handles: Vec<HANDLE> = {
+            let watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+            watched.iter().map(|w| w.2.as_raw_handle() as HANDLE).take(64).collect()
+        };
+        if handles.is_empty() {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+            continue;
+        }
+        // SAFETY: handles of threads `WATCHED` holds, open while it does (only
+        // this thread takes them out). A second's wait: new workers join in.
+        let ended = unsafe { WaitForMultipleObjects(handles.len() as u32, handles.as_ptr(), 0, 1000) };
+        let k = ended.wrapping_sub(WAIT_OBJECT_0) as usize;
+        if k >= handles.len() {
+            continue;
+        }
+        let (slot, screens_only, _gone) = {
+            let mut watched = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(at) = watched.iter().position(|w| w.2.as_raw_handle() as HANDLE == handles[k]) else {
+                continue;
+            };
+            watched.swap_remove(at)
+        };
+        let job = ACTIVE_JOBS.lock().unwrap_or_else(|e| e.into_inner()).get_mut(slot).and_then(Option::take);
+        match job {
+            Some((p, _)) => {
+                tracing::warn!(
+                    worker = slot,
+                    shaders = ?p.shaders,
+                    "a host pipeline's making ended its worker (under Wine: the host ran out of stack?): the title goes without this pipeline"
+                );
+                give_up(p, screens_only);
+            }
+            None => {
+                tracing::warn!(worker = slot, "a pipeline worker ended with no pipeline in the making");
+                if !spawn_worker(screens_only) {
+                    tracing::warn!("no worker to take the place of the one that ended");
+                }
+            }
+        }
+    }
+}
+
 /// Starts one worker: one for passes over the screen alone, or one of the
 /// others.
 fn spawn_worker(screens_only: bool) -> bool {
     let slot = NEXT_SLOT.fetch_add(1, Ordering::Relaxed);
     let spawned = std::thread::Builder::new()
         .name(format!("victory-pipelines-{slot}"))
-        .stack_size(8 << 20)
+        .stack_size(worker_stack())
         .spawn(move || {
             WORKER_SLOT.set(slot);
             // Below the title's own threads (loading, recording),
@@ -843,11 +941,23 @@ fn spawn_worker(screens_only: bool) -> bool {
                 }
             }
         });
-    if let Err(e) = spawned {
-        tracing::warn!(error = %e, "no pipeline worker");
-        false
-    } else {
-        true
+    match spawned {
+        Err(e) => {
+            tracing::warn!(error = %e, "no pipeline worker");
+            false
+        }
+        // (The watch needs the guard's note of what each worker makes.)
+        Ok(worker) if watch_on() && guard_on() => {
+            static WATCH: std::sync::Once = std::sync::Once::new();
+            WATCH.call_once(|| {
+                if let Err(e) = std::thread::Builder::new().name("victory-pipelines-watch".into()).spawn(watch_workers) {
+                    tracing::warn!(error = %e, "the pipeline workers are not watched");
+                }
+            });
+            WATCHED.lock().unwrap_or_else(|e| e.into_inner()).push((slot, screens_only, worker));
+            true
+        }
+        Ok(_) => true,
     }
 }
 
@@ -872,6 +982,23 @@ fn drained() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_panicking_pipeline_is_refused_and_the_worker_continues() {
+        let failed = Arc::new(Pending::new(Vec::new(), None));
+        let next = Arc::new(Pending::new(Vec::new(), None));
+        let failed_job = failed.clone();
+        let next_job = next.clone();
+        std::thread::spawn(move || {
+            failed_job.make_with(|| panic!("synthetic pipeline build panic"));
+            next_job.make_with(|| None);
+        })
+        .join()
+        .expect("the pipeline worker should survive");
+        assert!(matches!(failed.made.get(), Some(None)));
+        assert!(matches!(next.made.get(), Some(None)));
+        failed.make_with(|| panic!("a completed pipeline should not be rebuilt"));
+    }
 
     #[test]
     fn worker_count_follows_the_processors_and_the_switch() {

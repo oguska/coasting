@@ -128,23 +128,39 @@ fn integer_format(f: DXGI_FORMAT) -> bool {
 /// others keep theirs.
 fn host_blend(blend: &D3D12_BLEND_DESC, targets: &D3D12_RT_FORMAT_ARRAY) -> D3D12_BLEND_DESC {
     let count = (targets.NumRenderTargets as usize).min(8);
-    let per_target = blend.IndependentBlendEnable.as_bool();
-    let blends = |i: usize| {
-        blend.RenderTarget[if per_target { i } else { 0 }]
-            .BlendEnable
-            .as_bool()
-    };
-    if !(0..count).any(|i| integer_format(targets.RTFormats[i]) && blends(i)) {
-        return *blend;
-    }
+    let integer = |i: usize| integer_format(targets.RTFormats[i]);
     let mut host = *blend;
-    if !per_target {
-        host.IndependentBlendEnable = true.into();
-        host.RenderTarget = [blend.RenderTarget[0]; 8];
-    }
-    for i in 0..count {
-        if integer_format(targets.RTFormats[i]) {
+    if (0..count).any(integer) {
+        if !blend.IndependentBlendEnable.as_bool() {
+            let first = blend.RenderTarget[0];
+            let active = first.BlendEnable.as_bool() || first.LogicOpEnable.as_bool();
+            if active && (0..count).any(|i| !integer(i)) {
+                // One description for every target: each its own copy of slot 0, so that
+                // only the integer ones change. Slots past the targets in use do not blend.
+                host.IndependentBlendEnable = true.into();
+                for (i, target) in host.RenderTarget.iter_mut().enumerate() {
+                    if i < count {
+                        *target = first;
+                    } else {
+                        target.BlendEnable = false.into();
+                    }
+                }
+            } else if active {
+                // Every target is an integer one: switch slot 0 off, stay on one description.
+                host.RenderTarget[0].BlendEnable = false.into();
+                host.RenderTarget[0].LogicOpEnable = false.into();
+            }
+        }
+        for i in (0..count).filter(|&i| integer(i)) {
             host.RenderTarget[i].BlendEnable = false.into();
+            host.RenderTarget[i].LogicOpEnable = false.into();
+        }
+    }
+    // D3D12 rejects a PSO that has IndependentBlendEnable and LogicOpEnable on any slot,
+    // even an unused one (E_INVALIDARG, and the draws are lost).
+    if host.IndependentBlendEnable.as_bool() {
+        for target in &mut host.RenderTarget {
+            target.LogicOpEnable = false.into();
         }
     }
     host
@@ -228,10 +244,17 @@ impl GraphicsState {
                 }
                 15 => {
                     self.targets = data.cast::<D3D12_RT_FORMAT_ARRAY>().read_unaligned();
-                    for f in &mut self.targets.RTFormats {
+                    // The console's stream struct is reused: formats past NumRenderTargets can
+                    // be stale, and D3D12 rejects any that is not UNKNOWN.
+                    self.targets.NumRenderTargets = self.targets.NumRenderTargets.min(8);
+                    let count = self.targets.NumRenderTargets as usize;
+                    for f in &mut self.targets.RTFormats[..count] {
                         f.0 = crate::resource::target_format(crate::resource::pc_format(
                             f.0 as u32,
                         )) as i32;
+                    }
+                    for f in &mut self.targets.RTFormats[count..] {
+                        *f = DXGI_FORMAT_UNKNOWN;
                     }
                 }
                 16 => {
@@ -1215,6 +1238,40 @@ mod tests {
             assert_eq!(host.RenderTarget[2].SrcBlend, D3D12_BLEND_SRC_ALPHA);
             assert_eq!(host.RenderTarget[0].DestBlend, D3D12_BLEND_INV_SRC_ALPHA);
         }
+    }
+
+    fn logic_op(independent: bool) -> D3D12_BLEND_DESC {
+        let mut b = GraphicsState::default().blend;
+        b.IndependentBlendEnable = independent.into();
+        b.RenderTarget[0].LogicOpEnable = true.into();
+        b.RenderTarget[0].LogicOp = D3D12_LOGIC_OP_COPY;
+        b
+    }
+
+    /// Slot 0 copied to every slot used to carry `LogicOpEnable` along with
+    /// `IndependentBlendEnable`, which D3D12 rejects (AnyXboxX #447/#457).
+    #[test]
+    fn logic_op_never_stays_on_with_independent_blend() {
+        let mixed = targets(&[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8_UINT]);
+        let mut per_target = blending(true);
+        per_target.RenderTarget[1].LogicOpEnable = true.into();
+        per_target.RenderTarget[7].LogicOpEnable = true.into();
+        let mut both = blending(false);
+        both.RenderTarget[0].LogicOpEnable = true.into();
+        for (blend, t) in [
+            (logic_op(false), mixed),
+            (both, mixed),
+            (logic_op(true), targets(&[DXGI_FORMAT_R8G8B8A8_UNORM])),
+            (per_target, mixed),
+        ] {
+            let host = host_blend(&blend, &t);
+            assert!(host.IndependentBlendEnable.as_bool());
+            assert!(host.RenderTarget.iter().all(|r| !r.LogicOpEnable.as_bool()));
+        }
+        // One integer target alone stays on one description, switched off.
+        let host = host_blend(&logic_op(false), &targets(&[DXGI_FORMAT_R8_UINT]));
+        assert!(!host.IndependentBlendEnable.as_bool());
+        assert!(!host.RenderTarget[0].LogicOpEnable.as_bool());
     }
 
     #[test]

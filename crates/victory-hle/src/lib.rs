@@ -11,6 +11,9 @@
 //! Resolution order for every import: an implementation in [`modules`],
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
+/// (`VICTORY_FPS`) The title's own frame limiter, let through in light frames.
+#[cfg(windows)]
+pub mod fpslimit;
 mod host;
 mod image_watch;
 #[cfg(all(windows, feature = "diagnostics"))]

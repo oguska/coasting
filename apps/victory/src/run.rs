@@ -221,15 +221,25 @@ pub fn run(
     // clock ticks at that interval (victory-gpu), and the title is given
     // the matching rate in place of its setting's 30 (VICTORY_TITLE_FPS
     // overrides it; `off` leaves the title alone).
+    // `VICTORY_FPS` (our light frames, off without it): the simulation's
+    // shortest step follows the faster of its rate and the title's, so light
+    // frames shown faster keep game time to the wall clock.
+    #[cfg(windows)]
+    let light_fps = if execute { victory_hle::fpslimit::light_fps() } else { None };
+    #[cfg(windows)]
+    let mut title_fps = None;
     #[cfg(windows)]
     if execute && let Some(ms) = victory_loader::frame_rate::asked_interval_ms() {
         use victory_loader::frame_rate::{Patched, SITES, apply, title_interval_us, title_rate};
         let asked = std::env::var("VICTORY_TITLE_FPS").ok();
         match title_rate(ms, asked.as_deref()) {
             Some(rate) => {
+                title_fps = Some(rate);
                 let size = image.info().size_of_image as usize;
+                // With `VICTORY_FPS` the shortest step is patched below.
+                let sites = if light_fps.is_some() { &SITES[..2] } else { &SITES[..] };
                 // SAFETY: the image stays mapped and nothing of it has run yet.
-                let done = unsafe { apply(image.base(), size, rate, &SITES) };
+                let done = unsafe { apply(image.base(), size, rate, sites) };
                 let patched = done.iter().filter(|d| **d == Patched::Done).count();
                 println!(
                     "frame rate: our clock {ms} ms; the title's rate {rate} ({patched} of {} reads of its setting patched; it asks for {} us at 60 Hz)",
@@ -239,6 +249,22 @@ pub fn run(
             }
             None => println!("frame rate: our clock {ms} ms; the title's own rate (30) left as it is"),
         }
+    }
+    #[cfg(windows)]
+    if let Some(light) = light_fps {
+        use victory_loader::frame_rate::{Patched, SITES, apply, step_rate};
+        let step = step_rate(title_fps, light);
+        let size = image.info().size_of_image as usize;
+        // SAFETY: the image stays mapped and nothing of it has run yet.
+        let done = unsafe { apply(image.base(), size, step, &SITES[2..]) };
+        let patched = done.iter().all(|d| *d == Patched::Done);
+        println!(
+            "frame rate: light frames at up to {light} a second (VICTORY_FPS); the simulation's shortest step 1/{step} s ({})",
+            if patched { "patched" } else { "NOT patched: see the log" }
+        );
+        // The title's own frame limiter, let through in light frames.
+        // SAFETY: as above.
+        unsafe { victory_hle::fpslimit::install(image.base()) };
     }
     // The output size and render scale (VICTORY_OUTPUT, VICTORY_RENDER_SCALE,
     // VICTORY_UPSCALER; each off without it).

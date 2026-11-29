@@ -34,6 +34,9 @@ pub(crate) struct TablePlan {
 
 struct TableGroup {
     slot: u8,
+    /// Who reads the table, for [`FreshTable::ready`]: unique per group
+    /// made, never an address a later plan can take again (AnyXboxX #288).
+    reader_id: u64,
     has_cbv: bool,
     has_uav: bool,
     max_dword: u32,
@@ -56,6 +59,10 @@ impl TablePlan {
             .iter()
             .map(|&slot| TableGroup {
                 slot,
+                reader_id: {
+                    static NEXT_READER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                    NEXT_READER.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                },
                 has_cbv: false,
                 has_uav: false,
                 max_dword: 0,
@@ -581,7 +588,7 @@ pub(crate) struct State {
     host_heaps_set: bool,
     /// Tables made afresh in this list: (table, slot count, contents) → first
     /// dynamic slot.
-    fresh_tables: std::collections::HashMap<(u64, u32, u64), FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
+    fresh_tables: std::collections::HashMap<FreshTableKey, FreshTable, std::hash::BuildHasherDefault<crate::host::AddressHash>>,
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -4632,10 +4639,12 @@ impl State {
                         h.add([0x4841_4c46, k, 0]);
                     }
                 }
-                (table, n, h.0)
+                // (Scoped to the host heap: the same title table seen
+                // through another heap is another table, AnyXboxX #288.)
+                FreshTableKey { heap: std::ptr::from_ref(host) as u64, table, count: n, contents: h.0 }
             };
             // Who reads of it, and as what, as far as [`readable`] goes by it.
-            let reader = (std::ptr::from_ref(plan) as usize, plan.direct.len(), STORES.get(), TESTED_DEPTH.get().0);
+            let reader = (group.reader_id, STORES.get(), TESTED_DEPTH.get().0);
             if let Some(known) = self.fresh_tables.get_mut(&key) {
                 let first = known.first;
                 // This reader had it brought up to date, and nothing in the
@@ -4646,7 +4655,7 @@ impl State {
                     && let Some((_, depth)) = known.ready.iter().find(|(r, _)| *r == reader)
                 {
                     if *depth {
-                        TESTED_DEPTH.set((reader.3, true));
+                        TESTED_DEPTH.set((reader.2, true));
                     }
                     made.push((slot, first * 32));
                     continue;
@@ -5559,6 +5568,16 @@ impl<T, const N: usize> std::ops::DerefMut for Few<T, N> {
     }
 }
 
+/// What a table made afresh is known by: its host heap, title address,
+/// slot count and contents.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+struct FreshTableKey {
+    heap: u64,
+    table: u64,
+    count: u32,
+    contents: u64,
+}
+
 /// A table made afresh in dynamic slots, in a list ([`State::tables`]).
 struct FreshTable {
     first: u32,
@@ -5567,7 +5586,7 @@ struct FreshTable {
     /// tested depth target) read were brought up to date, and whether that read the
     /// tested depth target.
     epoch: u64,
-    ready: Vec<((usize, usize, bool, usize), bool)>,
+    ready: Vec<((u64, bool, usize), bool)>,
 }
 
 /// Whether a table a list reads again, with nothing changed in the list
@@ -5637,7 +5656,7 @@ fn readable_inner(list: &HostList, kind: ResourceType, view: &View, precise: boo
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
             let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+                .is_some_and(|source| crate::texture::alias(list, *resource as This, source.get()));
             if !aliased
                 && let Some(t) = crate::resource::host_copy(*resource as This)
                 && t.flags() & 0x7 == 0

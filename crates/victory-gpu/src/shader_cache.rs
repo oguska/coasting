@@ -204,6 +204,9 @@ struct Translate<'a, F> {
     /// The build of the translator, written into the entry.
     source: &'a str,
     ran: AtomicBool,
+    /// What the last conversion made, for the caller when its entry could
+    /// not be written (Vertex f31db60c).
+    made: std::sync::Mutex<Option<HostShader>>,
 }
 
 impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Translate<'_, F> {
@@ -217,7 +220,9 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
         let shader = (self.translate)(&input[32..]).map_err(anyhow::Error::msg)?;
-        Ok(encode(&shader, self.source))
+        let entry = encode(&shader, self.source);
+        *self.made.lock().unwrap_or_else(|e| e.into_inner()) = Some(shader);
+        Ok(entry)
     }
 }
 
@@ -237,7 +242,7 @@ fn shader_input(build: &[u8;32], container: &[u8]) -> Vec<u8> {
 
 pub(crate) fn on_disk(build: &[u8;32], container: &[u8]) -> bool {
     let Some(cache) = CACHE.get() else { return false; };
-    let key = Translate { translate: |_: &[u8]| Err(String::new()), source: SOURCE, ran: AtomicBool::new(false) };
+    let key = Translate { translate: |_: &[u8]| Err(String::new()), source: SOURCE, ran: AtomicBool::new(false), made: std::sync::Mutex::new(None) };
     let input = shader_input(build,container);
     let path = cache.path_for(&victory_pipeline::CacheKey::new(&key,&input));
     use std::io::Read;
@@ -275,12 +280,28 @@ fn cached_by(
         translate,
         source,
         ran: AtomicBool::new(false),
+        made: std::sync::Mutex::new(None),
     };
     let mut old: Option<HostShader> = None;
     for _ in 0..3 {
-        let path = cache
-            .get_or_convert(&converter, &input)
-            .map_err(|e| format!("{e:#}"))?;
+        let path = match cache.get_or_convert(&converter, &input) {
+            Ok(path) => path,
+            Err(e) => {
+                // The translator made it but the entry could not be written
+                // (a full disk, a locked entry): the translation still goes
+                // to the caller, so its pipeline is made (Vertex f31db60c).
+                let made = converter.made.lock().unwrap_or_else(|e| e.into_inner()).take();
+                let Some(shader) = made else {
+                    return Err(format!("{e:#}"));
+                };
+                static WARNED: AtomicBool = AtomicBool::new(false);
+                if !WARNED.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(error = %format_args!("{e:#}"), "shader cache write failed; the translation in memory is used");
+                }
+                MISSES.fetch_add(1, Ordering::Relaxed);
+                return Ok(shader);
+            }
+        };
         if let Some((shader, made_by)) = std::fs::read(&path).ok().and_then(|b| decode(&b)) {
             let ran = converter.ran.load(Ordering::Relaxed);
             if !ran && made_by != source.as_bytes() {
