@@ -870,6 +870,88 @@ fn v_cvt_off_f32_i4_uses_the_signed_low_nibble() {
 }
 
 #[test]
+fn v_cvt_flr_and_rpi_i32_f32_saturate_outside_the_i32_range() {
+    // v_cvt_rpi_i32_f32 v0, v1 (VOP1 0x00c); v_cvt_flr_i32_f32 (VOP1 0x00d).
+    let f = f32::to_bits;
+    let f_cases: &[f32] = &[
+        0.0,
+        1.5,
+        -1.5,
+        -0.5,
+        2147483520.0, // the largest float below 2^31
+        -2147483648.0,
+        2147483648.0, // 2^31: above every i32
+        1e10,
+        -1e10,
+        f32::MAX,
+        f32::MIN,
+        f32::INFINITY,
+        f32::NEG_INFINITY,
+    ];
+    // Signed NaNs: the sign of the (modified) source bits picks the range end.
+    let bits_cases: &[u32] = &[f(f32::NAN), 0xFFC0_0000];
+
+    // RDNA 2 saturates a rounded value outside [-2^31, 2^31) to its range
+    // end, and a NaN by its sign (Marvisak/VIctory#605, gfx1036).
+    let want = |bits: u32, rpi: bool| -> u32 {
+        let x = f32::from_bits(bits);
+        let end = |sign: bool| -> u32 {
+            if sign {
+                i32::MIN as u32
+            } else {
+                i32::MAX as u32
+            }
+        };
+        if x.is_nan() {
+            return end(x.is_sign_negative());
+        }
+        let floor = x.floor();
+        let r = if rpi && (x - floor) >= 0.5 {
+            floor + 1.0
+        } else {
+            floor
+        };
+        if r >= 2147483648.0 {
+            end(false)
+        } else if r < -2147483648.0 {
+            end(true)
+        } else {
+            r as i32 as u32
+        }
+    };
+
+    for (op, name) in [
+        (0x00cu16, "v_cvt_rpi_i32_f32"),
+        (0x00d, "v_cvt_flr_i32_f32"),
+    ] {
+        let rpi = op == 0x00c;
+        let shader = build_valu_cs(&[vop1(op, 0, vgpr(1))]);
+        let inputs: Vec<[u32; 4]> = f_cases
+            .iter()
+            .map(|&x| [f(x), 0, 0, 0])
+            .chain(bits_cases.iter().map(|&b| [b, 0, 0, 0]))
+            .collect();
+        run_cases(&shader, &inputs, |backend, _i, inp, got| {
+            let bits = inp[0];
+            assert_eq!(
+                got,
+                want(bits, rpi),
+                "{backend}: {name}({bits:#010x} / {:?}) = {got:#010x}, want {:#010x}",
+                f32::from_bits(bits),
+                want(bits, rpi),
+            );
+        });
+    }
+    // Spot-check the reference: floor and round-up agree below 2^31.
+    assert_eq!(want(f(-1.5), false), (-2i32) as u32);
+    assert_eq!(want(f(-1.5), true), (-1i32) as u32);
+    assert_eq!(want(f(1.5), true), 2);
+    assert_eq!(want(f(2147483520.0), false), 2147483520);
+    assert_eq!(want(f(2147483648.0), false), i32::MAX as u32);
+    assert_eq!(want(0xFFC0_0000, true), i32::MIN as u32);
+}
+
+#[test]
 fn v_fract_f32_never_returns_one() {
     // v_fract_f32 v0, v1 (VOP1 opcode 0x020)
     let shader = build_valu_cs(&[vop1(0x020, 0, vgpr(1))]);
