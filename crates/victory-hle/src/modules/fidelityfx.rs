@@ -349,12 +349,21 @@ fn select_version(query_fn: Call, device: &ID3D12Device) -> Result<(u64, String)
             if is_fsr_4_1(&name) {
                 return Ok((id, name));
             }
-            available.push(name);
+            available.push((id, name));
         }
     }
+    // VICTORY_FIDELITYFX_HOST=1 (the title's own profile): the newest the
+    // adapter offers when it has no 4.1 (FSR 3.1 before RDNA 4).
+    if std::env::var_os("VICTORY_FIDELITYFX_HOST").is_some_and(|v| v == "1")
+        && let Some((id, name)) = available.first().cloned()
+    {
+        tracing::warn!(%name, "FidelityFX: no FSR 4.1 provider for this adapter; the newest it offers serves the title");
+        return Ok((id, name));
+    }
+    let names: Vec<_> = available.into_iter().map(|(_, name)| name).collect();
     Err(format!(
         "no FSR 4.1 provider for this adapter (available: {})",
-        available.join(", ")
+        names.join(", ")
     ))
 }
 
@@ -449,14 +458,11 @@ extern "C" fn ffxCreateContext(
     // SAFETY: a NUL-terminated name the DLL keeps, if any.
     let name = (!version.name.is_null())
         .then(|| unsafe { CStr::from_ptr(version.name) }.to_string_lossy());
-    if query_code != OK
-        || version.id != host.provider_id
-        || !name.as_deref().is_some_and(is_fsr_4_1)
-    {
+    if query_code != OK || version.id != host.provider_id || name.is_none() {
         tracing::warn!(
             query_code,
             provider = name.as_deref().unwrap_or("?"),
-            "FidelityFX created a different provider than the requested 4.1"
+            "FidelityFX created a different provider than the one requested"
         );
         // SAFETY: the PC provider just created the context with this allocator.
         unsafe { (host.destroy)(context, memory) };

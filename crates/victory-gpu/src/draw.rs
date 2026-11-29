@@ -206,6 +206,13 @@ fn bake_exact() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
 }
 
+/// Whether records copies aside the descriptor tables the card's mirror does
+/// not show (`VICTORY_RECORDS_UNSHOWN_TABLES=0`: read in place, as before).
+fn unshown_tables() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_RECORDS_UNSHOWN_TABLES").is_none_or(|v| v != "0"))
+}
+
 /// Whether a texture found changed with nothing to tell of it is looked at
 /// again in the next frame (`VICTORY_RECHECK_SOON=0`: after four, as
 /// before).
@@ -2441,9 +2448,21 @@ impl State {
                 }
                 continue;
             }
-            if crate::um::cpu_ask(table, u64::from(group.max_dword) * 4 + 32, "record table") {
-                if let Some(copy) = self.beside(list, table, group.max_dword / 8 + 1, &[]) {
-                    made.push((group.slot, self.scan(list, c, group, table, copy, compute)));
+            let bytes = u64::from(group.max_dword) * 4 + 32;
+            // A table in memory the card's mirror does not show (our own descriptor heaps come from our allocator,
+            // outside the unified stretches) reads as zeros through it: every record in it names nothing. Such a
+            // table is copied aside, as one in a CPU-only reservation is (`VICTORY_RECORDS_UNSHOWN_TABLES`, on; `=0`:
+            // read in place as before). Tables the card is shown are not touched.
+            let unshown = unshown_tables() && !crate::um::holds(table as usize, bytes as usize);
+            if unshown {
+                static SAID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+                if SAID.fetch_add(1, Ordering::Relaxed) == 0 {
+                    tracing::info!(table = format_args!("{table:#x}"), "records: descriptor tables the card is not shown are copied aside (VICTORY_RECORDS_UNSHOWN_TABLES)");
+                }
+            }
+            if unshown || crate::um::cpu_ask(table, bytes, "record table") {
+                if let Some(offset) = self.scan(list, c, group, table, None, compute) {
+                    made.push((group.slot, offset));
                     continue;
                 }
                 crate::host::fail(format_args!("could not copy the descriptor table at {table:#x}"));
@@ -2452,12 +2471,17 @@ impl State {
                 once!(table = format_args!("{table:#x}"), "a descriptor table outside the card's first reach of title memory reads nothing");
                 continue;
             };
-            made.push((group.slot, self.scan(list, c, group, table, direct as u32, compute)));
+            if let Some(offset) = self.scan(list, c, group, table, Some(direct as u32), compute) {
+                made.push((group.slot, offset));
+            }
         }
         made
     }
 
-    fn scan(&mut self, list: &HostList, c: &'static crate::records::Canon, group: &TableGroup, table: u64, direct: u32, compute: bool) -> u32 {
+    /// `direct`: the offset the card reads the table at in place; `None`: the table is read from a copy
+    /// made beside (`beside`) unless an earlier scan of it in this epoch is reused, which needs no copy.
+    /// `None` back: that copy could not be made.
+    fn scan(&mut self, list: &HostList, c: &'static crate::records::Canon, group: &TableGroup, table: u64, direct: Option<u32>, compute: bool) -> Option<u32> {
         use crate::records::{BUFFER, SLOT, UNCOVERED};
         let tested = TESTED_DEPTH.get();
         let key = (table, std::ptr::from_ref(group) as usize, STORES.get(), tested.0);
@@ -2477,8 +2501,12 @@ impl State {
             if depth {
                 TESTED_DEPTH.set((tested.0, true));
             }
-            return offset;
+            return Some(offset);
         }
+        let direct = match direct {
+            Some(direct) => direct,
+            None => self.beside(list, table, group.max_dword / 8 + 1, &[])?,
+        };
         self.counts[0] += 1;
         let mut uncovered: Few<u32, 8> = Few::default();
         let mut read_depth = false;
@@ -2561,7 +2589,7 @@ impl State {
         if once {
             self.scanned.insert(key, (list.epoch(), offset, read_depth));
         }
-        offset
+        Some(offset)
     }
 
     fn beside(&mut self, list: &HostList, table: u64, n: u32, uncovered: &[u32]) -> Option<u32> {
