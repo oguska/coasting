@@ -610,7 +610,7 @@ impl GdiSurface {
         );
         self.kv(c1, r(8), col_w, "Machine", &format!("{:.0}%", s.sys_cpu_pct), pct_col(s.sys_cpu_pct, 75.0, 92.0));
         self.kv(c1, r(9), col_w, "Submit", &format!("{:.1} ms/f", s.c[0] / 1e3), ms_col(s.c[0] / 1e3));
-        self.kv(c1, r(10), col_w, "Copy prep", &format!("{:.1} ms/f", s.c[5] / 1e3), ms_col(s.c[5] / 1e3 * 1.4));
+        self.kv(c1, r(10), col_w, "Copy prep", &format!("{:.1} ms/f", s.c[4] / 1e3), ms_col(s.c[4] / 1e3 * 1.4));
         self.kv(c1, r(11), col_w, "Copy-back", &format!("{:.1} ms/f", s.c[8] / 1e3), ms_col(s.c[8] / 1e3 * 2.5));
         self.kv(
             c1,
