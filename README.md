@@ -26,17 +26,17 @@ https://dai.ly/k3zCy3ZLP40qDINcoCS
 ### Test Hardware (Reference Setup)
 | Component | Specification |
 |-----------|---------------|
-| **OS / Kernel** | CachyOS Linux (`7.3.6-3-cachyos`) |
-| **CPU** | Intel Core i7-13700KF (16 cores / 16 threads, HT off — 8P + 8E) |
-| **RAM** | 32 GiB DDR5 (31 GiB usable) |
-| **GPU** | AMD Radeon RX 9070 XT 16 GB (RDNA 4 / `GFX1201`, **ReBAR enabled**) |
-| **Runtime** | **Proton** (`proton-cachyos-slr`, `WINEFSYNC=1`), `vkd3d-proton`, patched Mesa RADV `26.3.1` (`patches/mesa.patch`, `RADV_LAZY_L2_WRITEBACK=1`) |
-| **Build & Settings** | **Release build**; the latest log does not record all runtime settings |
+| **OS / Kernel** | Arch Linux (`7.3.6-3-cachyos`) |
+| **CPU** | AMD Ryzen 7 5700X (8 cores / 16 threads) |
+| **RAM** | 125.7 GiB usable |
+| **GPU** | AMD Radeon RX 9070 XT 16 GB (RDNA 4 / `GFX1201`, ReBAR enabled) |
+| **Runtime** | Proton-CachyOS SLR, vkd3d-proton and Mesa RADV `26.3.1` |
+| **Build & Settings** | Release build, Xbox Series X profile, `2560x1440` output; the log does not record all runtime settings |
 
 ### Measured Results (Latest Logged Run)
 - **Native FPS**: **28.0 FPS median** (19 approximately five-second intervals, **19.4–30.8 FPS**), from `local/run/play-20261129-224346.log` on 2026-11-29. The first five startup intervals are excluded; scene and frame-generation settings are not established by the log. These are interval averages, not per-frame percentiles.
 - **Copy overhead**: The same intervals report **0.0 ms/frame** GPU→CPU copy-back and approximately **0.1 MB/frame** buffer copies, rounded by the logger.
-- The previous VRAM and stability figures are not retained here: the latest log does not establish a comparable steady-state VRAM range or prove the absence of crashes or GPU faults.
+- **VRAM**: Immediately after swapchain creation, the log reports **381 MB in use** against a **15,350 MB budget**. This startup snapshot is not a gameplay steady-state measurement; the log does not establish the absence of crashes or GPU faults.
 
 ---
 
