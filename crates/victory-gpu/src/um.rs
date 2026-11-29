@@ -1176,7 +1176,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
             && let Some((heap, buffer, gpu)) = mirrored(chunk)
         {
             let bias = start - base as u64;
-            crate::inplace::counted(window, len);
+            crate::inplace::counted(window, start, len);
             STATS[6].fetch_add(1, Ordering::Relaxed);
             return Some(Placed { buffer, heap, gpu: gpu + bias, bias });
         }
@@ -1218,7 +1218,7 @@ pub(crate) fn place_for(start: u64, len: u64, window: bool) -> Option<Placed> {
     mirror(&mut state, chunk)?;
     let (heap, buffer, gpu) = state.mirrors.get(&chunk)?;
     let bias = start - base as u64;
-    crate::inplace::counted(window, len);
+    crate::inplace::counted(window, start, len);
     STATS[6].fetch_add(1, Ordering::Relaxed);
     Some(Placed { buffer: buffer.clone(), heap: heap.clone(), gpu: gpu + bias, bias })
 }

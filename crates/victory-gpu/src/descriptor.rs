@@ -1252,15 +1252,121 @@ fn constant_of(i: u32, generation: u32) -> View {
     View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
-/// A placed view's shape and its address.
+/// A placed view's shape and its address. What the title leaves there from
+/// its stack is left out, so that views alike share a shape: kept, it made
+/// nearly every view a shape of its own (1.9 million after eight minutes of
+/// driving, 550 MB with their index, never let go). That is words 1 and 13
+/// of a texture's description, the filler of its layout (every use of a
+/// placed texture's description leaves them out: `crate::resource::texture_at`,
+/// `same_placed_texture`), and the view's words the host never reads
+/// ([`view_words_read`]). `VICTORY_PLACED_FILLER=1` keeps them all.
 fn shape_of(unordered: bool, resource: &[u32; 14], desc: &[u32; 16]) -> (Shape, u64) {
+    const BUFFER: u32 = 1;
     let mut rest = [0u32; 14];
     rest[..10].copy_from_slice(&desc[..10]);
     rest[10..].copy_from_slice(&desc[12..]);
+    let mut resource = *resource;
+    if !crate::resource::placed_filler_kept() {
+        if resource[0] != BUFFER {
+            (resource[1], resource[13]) = (0, 0);
+        }
+        let read = view_words_read(unordered, desc[1]);
+        for (w, word) in rest[..10].iter_mut().enumerate() {
+            if !read[w] {
+                *word = 0;
+            }
+        }
+        rest[10..].fill(0);
+    }
     (
-        (unordered, *resource, rest),
+        (unordered, resource, rest),
         u64::from(desc[10]) | u64::from(desc[11]) << 32,
     )
+}
+
+/// Which of the ten words of a placed view's description, a D3D12 shader
+/// resource (`unordered` false) or unordered access view description as the
+/// host reads it (`srv_desc`, `uav_desc` in `descriptor::host`), say
+/// anything for a view of `dimension`: the format, the dimension, a shader
+/// view's component mapping, and the words of the union member of that
+/// dimension. Not read: the hole before a shader view's union (word 3,
+/// where the union of 8-byte alignment begins), the union's words past its
+/// member, and words 12 to 15 of the title's 16 (past the address); the title
+/// leaves there what its stack held. Unknown dimensions: all ten.
+fn view_words_read(unordered: bool, dimension: u32) -> [bool; 10] {
+    // Where the union begins, and how many of its words each dimension uses.
+    // (2D MS: the member's one word, and the next, are kept all the same,
+    // for code that reads a first level and a count of every texture view.)
+    let (union, used) = if unordered {
+        // Buffer, 1D, 1D array, 2D, 2D array, 2D MS, 2D MS array, 3D.
+        (2, [0, 7, 1, 3, 2, 4, 2, 2, 3].get(dimension as usize).copied())
+    } else {
+        // Buffer, 1D, 1D array, 2D, 2D array, 2D MS, 2D MS array, 3D,
+        // cube, cube array, acceleration structure.
+        (4, [0, 5, 3, 5, 4, 6, 2, 2, 3, 3, 5, 2].get(dimension as usize).copied())
+    };
+    let Some(used) = used.filter(|_| dimension != 0) else {
+        return [true; 10];
+    };
+    std::array::from_fn(|w| w < 2 || (!unordered && w == 2) || (union..union + used).contains(&w))
+}
+
+/// Diagnostics: the shapes of placed views made, and which of their words
+/// differed from the last shape made of the same kind (unordered or not, the
+/// resource's dimension and format, the view's format and dimension), every
+/// five seconds: words that differ there for nearly every new shape are what
+/// still makes views alike shapes of their own.
+#[cfg(feature = "diagnostics")]
+fn shape_made(shape: &Shape, kept: usize) {
+    struct Made {
+        since: std::time::Instant,
+        made: u64,
+        compared: u64,
+        /// The resource's 14 words, then the view's 14 kept.
+        differed: [u64; 28],
+        last: std::collections::HashMap<(bool, u32, u32, u32, u32), Shape>,
+    }
+    static MADE: std::sync::Mutex<Option<Made>> = std::sync::Mutex::new(None);
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    let m = made.get_or_insert_with(|| Made {
+        since: std::time::Instant::now(),
+        made: 0,
+        compared: 0,
+        differed: [0; 28],
+        last: std::collections::HashMap::new(),
+    });
+    m.made += 1;
+    let (unordered, resource, rest) = shape;
+    let kind = (*unordered, resource[0], resource[8], rest[0], rest[1]);
+    if let Some((_, was_resource, was_rest)) = m.last.insert(kind, *shape) {
+        m.compared += 1;
+        for (w, (a, b)) in resource.iter().chain(rest).zip(was_resource.iter().chain(&was_rest)).enumerate() {
+            if a != b {
+                m.differed[w] += 1;
+            }
+        }
+    }
+    if m.since.elapsed().as_secs() < 5 {
+        return;
+    }
+    let mut words: Vec<(u64, usize)> = m.differed.iter().copied().zip(0..).filter(|&(n, _)| n > 0).collect();
+    words.sort_unstable_by_key(|&w| std::cmp::Reverse(w));
+    let text: Vec<String> = words
+        .iter()
+        .take(8)
+        .map(|&(n, w)| if w < 14 { format!("resource w{w}: {n}") } else { format!("view w{}: {n}", if w < 24 { w - 14 } else { w - 12 }) })
+        .collect();
+    tracing::info!(
+        "shapes of placed views: {} made in {:.0} s ({kept} kept), {} compared with the last of their kind; words that differed: {}",
+        m.made,
+        m.since.elapsed().as_secs_f64(),
+        m.compared,
+        if text.is_empty() { "none".to_string() } else { text.join(", ") }
+    );
+    (m.since, m.made, m.compared, m.differed) = (std::time::Instant::now(), 0, 0, [0; 28]);
+    if m.last.len() > 1 << 16 {
+        m.last.clear();
+    }
 }
 
 /// The record words that name the view of placed memory at `address` with
@@ -1772,10 +1878,9 @@ fn words<const N: usize>(desc: *const [u32; N]) -> Option<[u32; N]> {
 
 /// Device method.
 pub(crate) extern "system" fn create_cbv(_: This, desc: *const [u32; 4], handle: u64) {
-    if let Some([lo, hi, size, _]) = words(desc) {
-        let address = u64::from(lo) | u64::from(hi) << 32;
-        record(handle, View::Constant(address, size));
-    }
+    let [lo, hi, size, _] = words(desc).unwrap_or_default();
+    let address = u64::from(lo) | u64::from(hi) << 32;
+    record(handle, View::Constant(address, size));
 }
 
 /// Device method.
@@ -2087,6 +2192,17 @@ mod tests {
     }
 
     #[test]
+    fn a_null_cbv_overwrites_the_previous_descriptor() {
+        let mut slot = [0u64; 4];
+        let handle = slot.as_mut_ptr() as u64;
+        create_cbv(std::ptr::null(), &[0x1000, 0, 256, 0], handle);
+        assert_eq!(view(handle), Some(View::Constant(0x1000, 256)));
+
+        create_cbv(std::ptr::null(), std::ptr::null(), handle);
+        assert_eq!(view(handle), Some(View::Constant(0, 0)));
+    }
+
+    #[test]
     fn heaps_hold_count_descriptors_from_their_start() {
         let null = std::ptr::null();
         let desc = HeapDesc {
@@ -2234,29 +2350,45 @@ mod tests {
         // A resource description and a view no other test uses.
         let resource: [u32; 14] = std::array::from_fn(|k| 0x5ee0_0000 + k as u32);
         let mut desc: [u32; 16] = std::array::from_fn(|k| 0x7a70_0000 + k as u32);
+        // A view named by its shape comes back without the filler words of
+        // its description (1 and 13).
+        let shaped = {
+            let mut r = resource;
+            (r[1], r[13]) = (0, 0);
+            r
+        };
         let mine = |v: &View| match v {
             View::Constant(address, _) => (0x6_0000_0000..0x6_1000_0000).contains(address),
-            View::Placed(_, r, _) => *r == resource,
+            View::Placed(_, r, _) => *r == resource || *r == shaped,
             _ => false,
         };
         let entries = || VIEWS.read().unwrap().list.iter().filter(|(v, _)| mine(v)).count();
-        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == resource).count();
+        let shapes = || VIEWS.read().unwrap().shapes.iter().filter(|s| s.1 == shaped).count();
         for n in 0..20_000u64 {
             let address = 0x6_0000_0000 + n * 0x100;
             create_cbv(null, &[address as u32, (address >> 32) as u32, 512, 0], at);
             assert_eq!(view(at), Some(View::Constant(address, 512)));
             let placed = 0xd_4940_0000 + n * 0x1_0000;
             (desc[10], desc[11]) = (placed as u32, (placed >> 32) as u32);
-            create_placed_srv(null, &resource, &desc, at);
-            assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
+            // Whatever the title's stack left in the filler.
+            let mut filled = resource;
+            (filled[1], filled[13]) = (n as u32, (n * 7) as u32);
+            create_placed_srv(null, &filled, &desc, at);
+            // (Words 12 to 15 of the view, never read, come back as zeros.)
+            let mut read = desc;
+            read[12..].fill(0);
+            assert_eq!(view(at), Some(View::Placed(false, shaped, read)));
         }
         assert_eq!(entries(), 0, "no table entries");
-        assert_eq!(shapes(), 1, "one shape for 20,000 placed views");
+        assert_eq!(shapes(), 1, "one shape for 20,000 placed views, whatever their filler");
         // The same shape, unordered: another shape.
         create_placed_uav(null, &resource, &desc, at);
-        assert_eq!(view(at), Some(View::Placed(true, resource, desc)));
+        let mut read = desc;
+        read[12..].fill(0);
+        assert_eq!(view(at), Some(View::Placed(true, shaped, read)));
         assert_eq!(shapes(), 2);
-        // Placed memory past 1 TiB (not title memory) is a table entry.
+        // Placed memory past 1 TiB (not title memory) is a table entry, as
+        // the title wrote it.
         (desc[10], desc[11]) = (0, 0x100);
         create_placed_srv(null, &resource, &desc, at);
         assert_eq!(view(at), Some(View::Placed(false, resource, desc)));
